@@ -4,14 +4,23 @@
 
 ## [Unreleased]
 
+## [3.0.3] - 2026-11-29
+
 ### 修复
 
+- 支持 Codex 26.1120+ 通过 `node_repl.exe` 和 `NODE_REPL_JS_BANNER` 直接启动 Computer Use，无需旧版 `CUA_REPL_NODE_REPL_PATH`。统一 Windows 环境变量的大小写查找，支持读取带 UTF-8 BOM 的 JSON，并按平台编码 `file://` URL。
+- 为 Tokio runtime 关闭设置等待上限，修复 native worker 已退出、宿主仍持有 stdin 时 bridge 挂起的问题。
+- 同一连接可跟踪多个显式 turn，并在退出时清理未结束的 turn。补齐部分指定的 `turn_ended` 参数并与元数据对齐，统一显式与自动清理的成功判据，发现 `turn_ended` 缺失时立即停止发送后续钩子，CLI 终态 JSON-RPC 错误按 `Stop` 清理。
+- 宿主关闭 stdin 后停止接收新通知，在十秒总时限内先排空已入队或部分写出的 worker 方向帧再清理。worker 退出时先向宿主排空已缓冲的通知、响应与本地错误再报错；发生残缺写出时不再追加清理帧。
+- 合并在途请求记录，避免目录过滤记录被驱逐并阻止握手期间取消 `initialize`。拒绝可绕过策略的顶层 JSON-RPC batch 数组，校验 `_meta` 已知字段类型，跳过空白行，并让反向取消与审批流量在大图写入受阻时继续转发。
 - 当前安装文档与固定版本客户端示例统一使用已发布的 npm 包名和版本。
 - 修正过期的 CLI 授权、协议、生命周期和发布顺序说明。
 
 ### 调整
 
-- 将已完成的 Rust 重写设计与任务计划迁入历史文档归档。
+- 将 native 模块拆为 `launch`、`transport`、`relay` 和 `client`，由精简的 `mod.rs` 导出入口。`discover` 输出 `config_source`，并按数值排列版本。
+- 将快速 lint 检查拆为独立任务，Windows 测试与构建并行，CI 使用 `rust-cache` 缓存，Windows Release 二进制只编译一次。发布流程对同一 commit SHA 执行 `cargo-deny` 检查，重试时保护已公开的 GitHub Release 资产。
+- 更新 PR、Issue 模板及贡献验收准则，要求先复现再修复、按实机验证层级记录证据，并将审阅绑定到已测 SHA。清理包括 Rust 重写计划在内的历史过程稿，保留可跳转的归档索引，并加强插件、发布与打包合同校验。
 - 补充第二台 Windows x64 主机上的 3.0.2 执行证据：发布验证时的 sandbox 阻塞未复现。
 
 ## [3.0.2] - 2026-11-19

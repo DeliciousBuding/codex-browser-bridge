@@ -6,14 +6,23 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.3] - 2026-11-29
+
 ### Fixed
 
+- Discover direct-launch Computer Use in Codex 26.1120+ from `node_repl.exe` and `NODE_REPL_JS_BANNER` without requiring `CUA_REPL_NODE_REPL_PATH`. Use case-insensitive Windows environment lookups, read JSON with a UTF-8 BOM, and encode `file://` URLs for the current platform.
+- Bound Tokio runtime shutdown so the bridge can exit when the native worker stops while the host still holds stdin open.
+- Track multiple explicit turns per connection and clean up each outstanding turn on exit. Reconcile partial `turn_ended` arguments with metadata, apply the same success criteria to explicit and automatic cleanup, stop sending hooks when `turn_ended` is unavailable, and use `Stop` cleanup for terminal CLI JSON-RPC errors.
+- On host EOF, stop accepting new notifications and drain queued or partially written worker-bound frames before cleanup, with a ten-second total deadline. On worker exit, drain buffered host-bound notifications, responses, and local errors before reporting failure. Skip cleanup frames after an incomplete write.
+- Track pending requests in one table to retain catalog filters and protect `initialize` from cancellation during handshake. Reject top-level JSON-RPC batch arrays, validate known `_meta` field types, skip blank lines, and keep reverse-direction cancellation and approval traffic flowing under image backpressure.
 - Aligned current installation docs and versioned client examples with the published npm package name and version.
 - Corrected stale CLI approval, protocol, lifecycle, and release-order descriptions.
 
 ### Changed
 
-- Archived the completed Rust rewrite design and task plan under the historical documentation archive.
+- Split the native module into `launch`, `transport`, `relay`, and `client` behind a small `mod.rs`. The `discover` command reports `config_source` and sorts versions numerically.
+- Run fast lint checks separately, parallelize Windows tests and builds, cache CI builds with `rust-cache`, and compile the Windows release binary once. Gate releases on `cargo-deny` for the same commit SHA and protect published GitHub Release assets on retry.
+- Update PR and issue templates and contribution criteria to require reproduction before a fix, distinguish levels of hardware evidence, and tie reviews to the tested SHA. Replace historical drafts, including the Rust rewrite plan, with a linked archive index and tighten plugin, release, and packaging contract checks.
 - Recorded Windows x64 3.0.2 execution evidence from a second host, where the sandbox block seen during release verification did not reproduce.
 
 ## [3.0.2] - 2026-11-19
