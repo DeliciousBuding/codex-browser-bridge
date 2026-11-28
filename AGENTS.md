@@ -17,7 +17,7 @@
 
 Codex / ChatGPT desktop 已经能通过内置原生运行时直接控制浏览器与桌面，不再把 bridge 包装成 Codex 插件，也不安装这个重复入口。bridge 作为通用 MCP/CLI 桥接层，供 Claude Code、Cursor、Antigravity、OpenClaw、Hermes Agent 等非 Codex 客户端复用已安装的原生运行时。
 
-`v3.0+` 只有两个入口：`codex-browser`（`--surface native-browser`，默认值，转发本机已安装的 `node_repl`）与 `codex-computer`（`--surface computer`，转发 `cua_repl`）。旧的 Chromium 扩展适配层、`codex_*` 结构化工具、profile 与会话文件已整体删除，不要重新引入。
+`v3.0.1+` 只有两个入口：`codex-browser`（`--surface native-browser`，默认值，转发本机已安装的 `node_repl`）与 `codex-computer`（`--surface computer`，转发 `cua_repl`）。旧的 Chromium 扩展适配层、`codex_*` 结构化工具、profile 与会话文件已整体删除，不要重新引入。
 
 ## 中继实现规范
 
@@ -31,6 +31,10 @@ Codex / ChatGPT desktop 已经能通过内置原生运行时直接控制浏览�
 - 每个连接或 CLI 调用拥有一个 worker 进程树；EOF/中断时取消在途请求、发 `turn_ended`、关闭 stdin、收掉进程树，超时或中断的调用绝不重放。
 - 帧与缓冲区上限保持固定：单帧 64 MiB、每侧出站积压 8 MiB / 256 帧、`batch` 单行 1 MiB、目录遍历 100 页 / 2048 项 / 64 KiB cursor。
 - 重启 worker、回退到别的运行时、或静默重定向到另一 surface 都属于错误行为。
+
+## 代码与验收纪律
+
+修复先复现，记录同一输入在修复前后的可观察结果；同步检查实现相同语义的其他入口。改动限于负责该行为的层。验收写清命令、协议往返或真机操作及对应版本，单列未测平台、客户端与审批路径。
 
 ## 测试
 
@@ -67,7 +71,11 @@ CI/release job 必须设置 `timeout-minutes`，长耗时测试步骤（Rust tes
 src/
   main.rs       入口（clap CLI：--surface native-browser|computer，--mode mcp|discover|doctor，--native-config，--image-dir，--omit-inline-images）
   lib.rs        模块声明
-  native/mod.rs launch row 发现、环境策略、自有 worker、全双工 MCP 中继、工具策略、CLI/doctor 与进程树清理
+  native/mod.rs        子模块声明与公共入口导出
+  native/launch.rs     launch row 发现、命令解析与环境策略
+  native/transport.rs  worker 进程树、stdio 帧读写与缓冲上限
+  native/relay.rs      全双工 MCP 转发、调用关联与 turn 清理
+  native/client.rs     CLI、目录查询与 doctor
   native/tests.rs  native 模块的单元测试（relay、launch 策略、清理与 CLI 结果）
   cli.rs        tools/call/batch 子命令定义
   logging.rs    日志初始化

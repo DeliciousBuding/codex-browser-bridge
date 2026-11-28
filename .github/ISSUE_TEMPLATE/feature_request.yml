@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a new tool, capability, or improvement.
+description: Suggest an improvement to the native relay or its distribution.
 labels: [enhancement]
 body:
   - type: markdown
@@ -18,7 +18,7 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: If you have a specific tool or API in mind, describe it here. Optional.
+      description: Describe the behavior you would expect from the bridge.
     validations:
       required: false
 
@@ -35,7 +35,7 @@ body:
       label: Scope check
       description: Pick whichever apply.
       options:
-        - label: This needs new MCP tools
-        - label: This needs new client/CDP methods
-        - label: This is a non-Windows port (Mac/Linux)
-        - label: This is a docs/example improvement
+        - label: Runtime discovery or worker lifecycle
+        - label: MCP forwarding, tool policy or CLI behavior
+        - label: Client integration, packaging or installation
+        - label: Documentation or configuration examples

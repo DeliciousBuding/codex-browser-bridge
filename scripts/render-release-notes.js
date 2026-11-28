@@ -49,9 +49,12 @@ function parseArgs(argv) {
       case "--out":
         options.out = next();
         break;
+      case "--strict-zh":
+        options.strictZh = true;
+        break;
       case "--help":
       case "-h":
-        console.log("Usage: node scripts/render-release-notes.js --version <X.Y.Z> [--prev-tag <vPrev>] [--out <file>]");
+        console.log("Usage: node scripts/render-release-notes.js --version <X.Y.Z> [--prev-tag <vPrev>] [--strict-zh] [--out <file>]");
         process.exit(0);
         break;
       default:
@@ -169,6 +172,7 @@ function main() {
   const english = readSection(CHANGELOG, options.version);
   if (!english) fail(`${CHANGELOG} is missing a dated section for ${options.version}`);
   const chinese = readSection(CHANGELOG_ZH, options.version);
+  if (!chinese && options.strictZh) fail(`${CHANGELOG_ZH} needs a non-empty dated section for ${options.version}`);
   if (!chinese) console.error(`render-release-notes: no ${CHANGELOG_ZH} section for ${options.version}; omitting Chinese notes`);
 
   const parts = [rewriteLinks(english, tag)];

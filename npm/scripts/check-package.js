@@ -72,9 +72,15 @@ function packedPackage(packDestination = fs.mkdtempSync(path.join(os.tmpdir(), "
 
 function main() {
   const { files, packageJson } = packedPackage();
-  for (const required of requiredFilesForEnv()) {
+  const expected = new Set(requiredFilesForEnv());
+  for (const required of expected) {
     if (!files.has(required)) {
       throw new Error(`npm package is missing ${required}`);
+    }
+  }
+  for (const file of files) {
+    if (!expected.has(file) && file !== "checksums.json") {
+      throw new Error(`npm package contains unexpected file ${file}`);
     }
   }
   const scripts = packageJson.scripts || {};

@@ -170,18 +170,32 @@ for (const readme of ["README.md", "README.zh-CN.md"]) {
 
 const examplesRoot = path.join(root, "examples");
 for (const filename of fs.readdirSync(examplesRoot).filter((name) => name.endsWith(".json"))) {
-  const text = readText(path.join("examples", filename));
-  JSON.parse(text);
-  for (const match of text.matchAll(/@delicious233\/[A-Za-z0-9._-]+@[^"'\s,\]]+/g)) {
-    const token = match[0];
-    const at = token.lastIndexOf("@");
-    const name = token.slice(0, at);
-    const version = token.slice(at + 1);
-    if (name !== packageJson.name) {
-      failures.push(`examples/${filename} uses stale package ${name}; expected ${packageJson.name}`);
+  const config = readJson(path.join("examples", filename));
+  const openCode = filename === "opencode.json";
+  const servers = openCode ? config.mcp : filename === "vscode.json" ? config.servers : config.mcpServers;
+  const names = filename === "native-browser.json" ? ["codex-browser"]
+    : filename === "native-computer-use.json" ? ["codex-computer"] : Object.keys(expectedServers);
+  if (Object.keys(servers || {}).length !== names.length) failures.push(`examples/${filename}: unexpected server count`);
+  for (const name of names) {
+    const server = servers?.[name];
+    const label = `examples/${filename} ${name}`;
+    if (!server || (openCode ? !Array.isArray(server.command) || server.args !== undefined
+      : typeof server.command !== "string" || !Array.isArray(server.args))) {
+      failures.push(`${label}: invalid command configuration`);
+      continue;
     }
-    if (name === packageJson.name && version !== packageJson.version) {
-      failures.push(`examples/${filename} pins ${token}; expected ${packageJson.name}@${packageJson.version}`);
+    const [command, ...args] = openCode ? server.command : [server.command, ...server.args];
+    if (command === "npx") {
+      if (args.shift() !== "-y" || args.shift() !== `${packageJson.name}@${packageJson.version}`) {
+        failures.push(`${label}: npx must launch the pinned bridge package`);
+      }
+    } else if (command !== "codex-browser-bridge") {
+      failures.push(`${label}: unknown executable ${command}`);
+    }
+    const pairs = [args.slice(0, 2), args.slice(2)];
+    if (args.length !== 4 || !pairs.some(([key, value]) => key === "--surface" && value === expectedServers[name]) ||
+        !pairs.some(([key, value]) => key === "--mode" && value === "mcp")) {
+      failures.push(`${label}: expected --surface ${expectedServers[name]} and --mode mcp`);
     }
   }
 }

@@ -1,15 +1,11 @@
-## Summary
+## Behavior
 
-<!-- 1-3 bullets on what changed and why. -->
+<!-- What input or condition triggers the change? Describe the result before and after. Link the issue if applicable. -->
 
-## Test plan
+## Regression evidence
 
-- [ ] `cargo test --locked` passes locally
-- [ ] `cargo clippy --locked -- -D warnings` is clean
-- [ ] If a tool was added/removed: README.md and README.zh-CN.md updated
-- [ ] If a tool was added/removed: `src/mcp/schema.rs` test `registered_tools_keep_go_order` updated (tool count)
-- [ ] CHANGELOG.md updated with user-visible changes under `[Unreleased]` or new version header
+<!-- For a fix, give the reproduction and the observed failure on the old build. -->
 
-## Related issues
+## Verification
 
-<!-- Closes #123, refs #456 -->
+<!-- List commands and results. Identify the surfaces, clients or platforms you did not exercise. -->

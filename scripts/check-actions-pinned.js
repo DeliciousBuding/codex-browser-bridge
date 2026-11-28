@@ -16,7 +16,9 @@ function workflowFiles(dir) {
     .map((entry) => path.join(dir, entry.name));
 }
 
-for (const file of workflowFiles(workflowsDir)) {
+const workflows = workflowFiles(workflowsDir);
+if (workflows.length === 0) failures.push("no workflow files found in .github/workflows");
+for (const file of workflows) {
   const rel = path.relative(process.cwd(), file).replace(/\\/g, "/");
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
 
@@ -45,6 +47,9 @@ for (const file of workflowFiles(workflowsDir)) {
     const ref = spec.slice(at + 1);
     if (!shaRef.test(ref)) {
       failures.push(`${rel}:${index + 1}: action ref must be a full commit SHA: ${spec}`);
+    }
+    if (!/\s+#\s*\S/.test(line)) {
+      failures.push(`${rel}:${index + 1}: include the version or branch next to the pinned SHA`);
     }
   });
 }

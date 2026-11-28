@@ -16,7 +16,10 @@ two targets:
 
 For either target the bridge discovers the launch row from
 `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`, or an explicit
-`--native-config` JSON), spawns one owned worker process tree (Windows Job
+`--native-config` JSON). Computer Use can also discover its bundled plugin's
+cached `.mcp.json`. Codex 26.1120+ can launch `node_repl.exe` directly with
+`NODE_REPL_JS_BANNER`. Older rows launch `node cua-repl.mjs` and specify
+`CUA_REPL_NODE_REPL_PATH`. The bridge starts the selected command in one owned worker process tree (Windows Job
 Object / Unix process group), and relays full-duplex JSON-RPC frames. Tool
 schemas, pagination cursors, images, errors, `elicitation/create` approvals,
 and the runtime's own MCP extensions pass through unmodified.
@@ -47,7 +50,11 @@ targets for this bridge.
 | Module | Responsibility |
 |---|---|
 | `main.rs` | CLI entry. `--surface native-browser\|computer`, `--mode mcp\|discover\|doctor`, `--native-config`, `--image-dir`, `--omit-inline-images`, and the `tools`/`call`/`batch` subcommands |
-| `native/mod.rs` | Launch discovery, host environment policy, owned worker spawn, full-duplex stdio MCP relay, tool policy, CLI/doctor workers, and `turn_ended` cleanup |
+| `native/mod.rs` | Native module declarations and public exports |
+| `native/launch.rs` | Launch discovery and provenance, command resolution, child environment, and tool policy |
+| `native/transport.rs` | Worker process ownership, bounded JSON frame reads, queued writes, and shutdown signals |
+| `native/relay.rs` | Full-duplex routing, request correlation, open turns, and shared cleanup hooks |
+| `native/client.rs` | CLI and doctor handshake, catalog traversal, tool calls, and CLI result output |
 | `native/tests.rs` | Relay, launch-policy, cleanup, and CLI result unit tests for the native module |
 | `cli.rs` | Shared CLI subcommand definitions (`tools`, `call`, `batch`) forwarded to the native runtime |
 | `logging.rs` | Log initialization |
@@ -88,7 +95,9 @@ disabled tool request fails locally with `-32602` instead of reaching the
 worker. If `turn_ended` is disabled, cleanup skips the hook and terminates
 the owned worker tree.
 
-An explicit `turn_ended` is tracked by request ID. The matching execution
+An explicit `turn_ended` is tracked by request ID. A partial session or turn
+ID selects the unique matching open turn. Ambiguous matches return `-32602`.
+The matching execution
 context clears and the generated turn rotates only after a successful result.
 JSON-RPC errors and `isError: true` retain the context for exit cleanup; an
 unanswered hook is cancelled and reported as an unknown outcome without replay.
@@ -104,16 +113,16 @@ rejected with `-32602` without closing the session.
 
 ### Launch environment policy
 
-The child is launched with `env_clear()` plus, in order: the platform core
-environment variables, literal `env` overrides, explicitly listed `env_vars`
-(`local` or default), and custom CA certificate variables resolved to absolute
-paths. Everything else is stripped, including Codex's non-inheritable internal
+After `env_clear()`, the bridge builds the child environment from the platform
+core variables, explicitly listed `env_vars` (`local` or default), custom CA
+variables resolved to absolute paths, and finally literal `env` overrides.
+It strips Codex's non-inheritable internal
 auth tokens (`NODE_REPL_AUTH_TOKEN`, `CODEX_GUARDIAN_DECISIONS_API_KEY`, and
 related variables).
 
 On Windows, bare commands such as `python` or `npx` are resolved against the
-constructed child `PATH` using the process's `PATHEXT`, matching Codex CLI's
-program resolver, and `PATHEXT` is forwarded. On Unix, the launch row must
+constructed child `PATH` using the same child environment's `PATHEXT`.
+On Unix, the launch row must
 carry desktop session variables (`DISPLAY`, `XAUTHORITY`, Wayland session
 variables) in `env` or `env_vars`; the bridge does not add them.
 
@@ -129,7 +138,7 @@ Frame and buffer limits are fixed rather than configurable:
 - 8 MiB and 256 frames of outbound relay backlog per side
 - 1 MiB per `batch` input line
 - 100 catalog pages, 2,048 catalog items, and 64 KiB cursors in CLI/doctor
-  traversal, with at most 1,024 tracked catalog requests
+  traversal, with at most 1,024 pending requests and 64 open turns per MCP connection
 
 Relay writes are wrapped in a 10-second timeout. Startup and tool timeouts
 default to 30 and 300 seconds and follow `startup_timeout_sec`/
@@ -137,13 +146,19 @@ default to 30 and 300 seconds and follow `startup_timeout_sec`/
 
 ### Deterministic worker ownership
 
-Each MCP connection or CLI invocation owns one worker process tree. On EOF or
-interrupt, the bridge cancels in-flight work, invokes `turn_ended` (`Stop` or
-`Interrupt`) for the active execution context with a fresh `callId` and no
-`progressToken`, closes child stdin, and terminates the tree. The cleanup
-budget is 8 seconds for `turn_ended` and transport close, followed by up to 8
-seconds for process-tree termination. Timed-out or interrupted calls exit
-nonzero and are never replayed.
+Each MCP connection or CLI invocation owns one worker process tree. Host stdin
+EOF lets queued frames finish writing under their existing deadlines. On
+worker EOF, the relay drains queued replies and notifications to the host,
+then reports the disconnect. While the worker is connected, exit cleanup
+cancels outstanding requests and sends `turn_ended` for each open execution
+context with a fresh `callId` and no `progressToken`. A settled call uses
+`Stop`. An interrupted tool uses `Interrupt`. A missing hook ends the hook loop.
+
+Cleanup has one 8-second budget for cancellations and hooks, then up to 8
+seconds to close stdin. The launcher gets 3 seconds to exit before the bridge
+terminates the owned tree and waits up to 8 seconds. After process cleanup,
+`main.rs` limits Tokio shutdown to 200 ms so a blocking read on open host stdin
+cannot hold the bridge open. Timed-out or interrupted calls exit nonzero.
 
 `js_reset` clears JavaScript bindings in the worker without closing user
 applications.
@@ -174,14 +189,15 @@ separate workers; handles cannot move between them.
 ## Data flow — a tool call
 
 1. MCP client sends `tools/call` (for example `js`) over stdio.
-2. `native/mod.rs::relay` checks the tool policy and fills missing correlation
+2. `native/relay.rs` checks the launch row's tool policy and fills missing correlation
    metadata.
-3. The frame is written to the owned worker's stdin.
+3. `native/transport.rs` writes the queued frame to the owned worker's stdin.
 4. The installed runtime executes it and returns a result or an
    `elicitation/create` request.
 5. The relay forwards the frame back to the client, or routes the elicitation
    response to the worker.
-6. On exit, `turn_ended` runs and the process tree is closed.
+6. On host exit, `native/relay.rs` handles the remaining turns and
+   `native/transport.rs` terminates the owned process tree.
 
 ## Testing
 

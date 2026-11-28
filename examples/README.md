@@ -11,7 +11,7 @@ discovery, the Browser bootstrap and approval requirements.
 | --- | --- |
 | Claude Code | Install via `claude plugin install codex-browser --marketplace DeliciousBuding/codex-browser-bridge`, or use [claude-code.json](claude-code.json) without the plugin. |
 | Antigravity (`agy`) | Install via `agy plugin install https://github.com/DeliciousBuding/codex-browser-bridge`, or merge [antigravity.json](antigravity.json) into `~/.gemini/config/mcp_config.json`. |
-| Cursor | Uses [.cursor-plugin/plugin.json](../.cursor-plugin/plugin.json), or merge [cursor.json](cursor.json) into Cursor's MCP configuration. |
+| Cursor | Uses [.cursor-plugin/plugin.json](https://github.com/DeliciousBuding/codex-browser-bridge/blob/main/.cursor-plugin/plugin.json), or merge [cursor.json](cursor.json) into Cursor's MCP configuration. |
 | VS Code / Copilot | Merge [vscode.json](vscode.json) (`servers` schema) into `.vscode/mcp.json` or user MCP settings. |
 | OpenCode | Merge [opencode.json](opencode.json) (`mcp` / `type: "local"` schema) into `opencode.json`. |
 | OpenClaw | Merge [openclaw.json](openclaw.json) into the client's stdio MCP settings. |

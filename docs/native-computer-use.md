@@ -28,6 +28,16 @@ bundle. `--native-config <file>` selects an explicit JSON configuration with
 the corresponding `mcpServers.node_repl` or `mcpServers.cua_repl` entry.
 Discovery never modifies user config or plugin caches.
 
+In `discover` output, `config_source.path` identifies the selected file.
+`config_source.kind` is `explicit_config` for `--native-config`,
+`codex_config_toml` for a Codex configuration row, or `bundled_plugin_cache`
+for a cached Computer Use plugin. The cache source also includes its `version`.
+
+Codex 26.1120+ Computer Use rows can launch `node_repl.exe` directly with
+`NODE_REPL_JS_BANNER` and omit `CUA_REPL_NODE_REPL_PATH`. Older rows run
+`node cua-repl.mjs` and supply `CUA_REPL_NODE_REPL_PATH`. Both forms use the
+same `--surface computer` entry.
+
 The bridge preserves the launch row's command, arguments, working directory,
 literal `env`, `env_vars`, `enabled` flag, timeout settings, and
 `enabled_tools`/`disabled_tools` lists, including `CUA_REPL_ENABLED_SURFACES` and
@@ -43,9 +53,8 @@ Local stdio launch follows Codex CLI's environment policy:
 - Strips ambient variables outside that set as well as Codex's non-inheritable
   internal auth tokens.
 - On Windows, resolves bare commands (such as `python` or `npx`) against the
-  constructed child `PATH` (using the process's `PATHEXT` for extension
-  matching, matching Codex CLI's `program_resolver`) while forwarding `PATHEXT`
-  in the child environment.
+  constructed child `PATH` and uses that child environment's `PATHEXT` for
+  extension matching. Launch-row overrides apply to both values.
 - Desktop session variables (such as `DISPLAY` and `XAUTHORITY` on X11, or
   Wayland session variables) must be present in the launch row's `env` or
   `env_vars`.
@@ -243,9 +252,11 @@ Each MCP connection or CLI invocation owns one native worker process tree
 (Windows Job Object with `CREATE_NO_WINDOW`, or Unix process group). `js_reset`
 clears JavaScript bindings in the worker without closing user applications.
 
-On EOF or interrupt (`SIGINT`/`SIGTERM`), the bridge cancels any in-flight
-request, invokes `turn_ended` (`Stop` or `Interrupt`) for the active execution
-context with a fresh `callId` and no `progressToken`, closes child `stdin`, and
+Host stdin EOF drains queued frames before cleanup. Worker EOF drains queued
+output to the host before the bridge reports the disconnect. During normal
+cleanup or interrupt (`SIGINT`/`SIGTERM`), the bridge cancels outstanding
+requests, invokes `turn_ended` (`Stop` or `Interrupt`) for each remaining open
+turn with a fresh `callId` and no `progressToken`, closes child `stdin`, and
 terminates the owned process tree (8-second `turn_ended` and transport-close
 budgets, followed by a 3-second graceful exit window and up to 8 seconds for
 process-tree termination). Timed-out or interrupted calls exit nonzero and are
@@ -277,6 +288,10 @@ Native reference: `cua-repl` 0.1.5 / Sky 0.7.21 and Codex host source
 not the exact source of every installed Codex binary. Tracking and
 remaining platform checks live in
 [issue #57](https://github.com/DeliciousBuding/codex-browser-bridge/issues/57).
+
+On 2026-11-29, a Windows x64 source build discovered the Codex `26.1120.50957` direct-launch `unified-computer-use` runtime. `discover` resolved the launch row, `doctor` connected, and `claude mcp list` connected from an isolated `CLAUDE_CONFIG_DIR`. All three checks used automatic discovery without `--native-config`.
+
+On the same date, Linux ARM64 X11 passed a native build, `cargo clippy --all-targets`, and all 76 tests (46 unit, 30 process integration). On the installed `cua_repl` and `node_repl` runtimes, live checks covered `doctor`, persistent `batch` bindings, `js_reset`, `cua.getState()`, and `turn_ended`. An isolated `claude mcp list` connected to both services. Process inspection after the checks found no orphaned workers.
 
 The published 3.0.2 Linux ARM64 binary passed both runtimes' startup/catalogs, batch bindings,
 reset, explicit turn hooks, and Browser client bootstrap on Linux ARM64 X11.

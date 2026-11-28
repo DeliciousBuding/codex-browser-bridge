@@ -10,7 +10,7 @@ on:
     - cron: "37 4 * * 1"
 
 concurrency:
-  group: supply-chain-${{ github.head_ref || github.run_id }}
+  group: ${{ github.event_name == 'pull_request' && format('supply-chain-pr-{0}', github.event.pull_request.number) || format('supply-chain-main-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

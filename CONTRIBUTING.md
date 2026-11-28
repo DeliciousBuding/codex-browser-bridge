@@ -82,34 +82,12 @@ interchangeable.
 - Update `CHANGELOG.md` with a release-ready section when preparing a release.
 - Update both `README.md` and `README.zh-CN.md` when user-facing behavior changes.
 
-## Changing the relay
+## Review and acceptance
 
-Relay work touches a small surface:
+For a fix, reproduce the failure before applying the change. Record the input, the old result, and the result from the fixed build. Check other paths that implement the same behavior, including both surfaces when they share relay logic.
 
-1. `src/native/mod.rs`: discovery, environment policy, relay framing, tool policy, or cleanup (`src/native/tests.rs` owns its unit tests).
-2. `src/cli.rs` / `src/main.rs`: CLI subcommands and flag validation.
-3. `tests/` or module tests: add coverage for the new behavior, including the failure path.
-4. Both READMEs and `docs/native-computer-use.md` when user-facing behavior changes.
-
-Keep new assertions about real relay behavior — forwarded frames, process
-teardown, or policy rejection — rather than matching documentation wording.
+Use protocol frames or process exit status to demonstrate relay behavior. For claims about an installed runtime, include the client, platform, and observed operation on a real machine. List any untested combinations. Merge the reviewed commit SHA after its checks pass. If the head changes, review the delta and check the new SHA.
 
 ## Releasing
 
-Maintainer-only. See [docs/release-process.md](docs/release-process.md) for the full contract.
-
-1. Bump the version in `Cargo.toml`, `Cargo.lock`, `npm/package.json`,
-   `.claude-plugin/plugin.json`, `.cursor-plugin/plugin.json`, `server.json`,
-   and both npm pins in `mcp.json`.
-2. Add a `## [X.Y.Z] - YYYY-MM-DD` section to both changelogs.
-3. Run the local release preflight in `docs/release-process.md`, including
-   plugin validation and npm package-content checks.
-4. Commit the release directly on `main` and push it.
-5. Tag from `main`: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
-6. The release workflow builds Windows, Linux GNU, and macOS binaries
-   (x64 + arm64; Linux glibc >= 2.39), generates
-   checksums and attestations, stages and publishes the GitHub Release, embeds
-   those checksums into the npm package, then publishes npm with provenance. If
-   a same-version rerun happens after npm is already published, the workflow
-   refuses to clobber Release assets unless the rebuilt hashes match the
-   published npm package checksums.
+Maintainers follow the [release process](docs/release-process.md).

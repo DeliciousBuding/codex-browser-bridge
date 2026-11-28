@@ -8,7 +8,7 @@ This project uses explicit SemVer tags, a curated changelog, GitHub Release asse
 - Release tags must be annotated tags named `vX.Y.Z`.
 - Pre-release tags may use SemVer pre-release syntax, for example `v2.0.0-beta.1`.
 - `Cargo.toml`, `Cargo.lock`, `npm/package.json`, `.claude-plugin/plugin.json`,
-  `.cursor-plugin/plugin.json`, `server.json`, and both npm pins in `mcp.json`
+  `.cursor-plugin/plugin.json`, `server.json`, and npm pins in `mcp.json` and `examples/*.json`
   must match the tag without the leading `v`.
 - npm publishes stable versions to the `latest` dist-tag and SemVer pre-release versions to the `next` dist-tag.
 - Rust MSRV is part of the compatibility contract. Do not raise `rust-version` unless the release notes call it out.
@@ -28,17 +28,17 @@ This project uses explicit SemVer tags, a curated changelog, GitHub Release asse
 ### Security
 ```
 
-Use only sections that have entries. Keep pending changes under `Unreleased`, then move them into the release section in the release PR. Release automation requires a non-empty dated `## [X.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md` for the tag being released.
+Use only sections that have entries. Keep pending changes under `Unreleased`, then move them into the release section in the release PR. Release automation requires a non-empty dated `## [X.Y.Z] - YYYY-MM-DD` section in each changelog for the tag being released.
 
 Write one change per bullet and keep every bullet on a single line; do not hard-wrap at a fixed column. Streamline an entry instead of appending clauses, because GitHub Release notes render the same paragraphs in a narrower column.
 
-`node scripts/render-release-notes.js --version X.Y.Z [--prev-tag vA.B.C] [--out file]` renders the GitHub Release body. It reads both changelogs in order, rewrites relative Markdown links to the tagged repository tree, appends one shared `### Install` block, and adds a compare link to the previous SemVer tag (auto-detected from git tags unless `--prev-tag` is passed). A version missing from `CHANGELOG.zh-CN.md` is omitted cleanly instead of failing the render.
+`node scripts/render-release-notes.js --version X.Y.Z [--prev-tag vA.B.C] [--strict-zh] [--out file]` renders the GitHub Release body. It reads both changelogs in order, rewrites relative Markdown links to the tagged repository tree, appends one shared `### Install` block, and adds a compare link to the previous SemVer tag (auto-detected from git tags unless `--prev-tag` is passed). Release validation and rendering use `--strict-zh` to require a non-empty Chinese section. Historical previews can omit that flag.
 
 ## Commit and PR Style
 
 - Use Conventional Commits prefixes: `feat:`, `fix:`, `docs:`, `test:`, `ci:`, `chore:`, `refactor:`.
 - Prefer one logical change per commit.
-- The release commit lands directly on `main` and includes:
+- Tag the reviewed release commit after it lands on `main`. It includes:
   - version bumps in all version files and MCP package pins listed above
   - changelog section for `X.Y.Z`
   - README, skill, plugin, and example changes needed for user-facing behavior
@@ -49,14 +49,14 @@ The release workflow must:
 
 1. Validate the annotated SemVer tag, version files, dated changelog section, and exact tag commit SHA.
    Manual release dispatch must run from the same branch as `main`; dispatching the workflow from another branch or fork ref is rejected before any publish job receives OIDC credentials.
-2. Check Windows, Linux, and macOS Rust, clippy, Rust tests, npm tests, and npm package contents from that exact SHA before creating assets. Linux tests and builds run natively on both x64 and arm64 runners; macOS tests and builds run on `macos-15`.
-3. Build Windows x64 and arm64 binaries, Linux GNU x64 and arm64 binaries on `ubuntu-24.04` and `ubuntu-24.04-arm` respectively, and macOS arm64 and x64 binaries on `macos-15`.
-4. Generate `checksums.txt` for all six binaries.
+2. Validate the plugin surface and run the `supply-chain` job (`cargo deny check`) against that commit. All platform checks and the supply-chain gate must pass before the release job starts.
+3. Build the Windows x64 and arm64 executables once in the Windows test job, run `--version` on x64 and upload both executables as a workflow artifact. The Linux jobs build on native Ubuntu 24.04 x64 and arm64 runners. The macOS job builds both targets on `macos-15`.
+4. Download the tested binaries in the release job and generate `checksums.txt` for all six assets.
 5. Generate GitHub artifact attestations for all six binaries and the checksum file.
 6. Stage the checksum file as a workflow artifact for npm package embedding.
-7. If the npm version is already published, compare the current `checksums.txt` with the published npm package's embedded checksums before uploading release assets. Same-version reruns may only clobber GitHub Release assets when the binary hashes still match the package users already install.
-8. Create or update a draft GitHub Release from the section rendered by `scripts/render-release-notes.js` and upload assets with clobber semantics so reruns can recover from partial failures.
-9. Publish the GitHub Release before npm publish so the npm installer can download public binary assets as soon as the package is visible.
+7. If the npm version already exists, compare its embedded checksums with the current binaries. A registry error other than a missing version aborts the release.
+8. For an existing public GitHub Release, download its checksums and binaries, compare the checksum list with this run, then verify each downloaded binary. Any difference stops publication. Matching assets are reused even if npm has never published this version.
+9. For a new or draft release, stage the bilingual notes and assets, replace partial draft uploads, then publish the GitHub Release so the npm installer can download public binaries.
 10. Embed release checksums into the npm package and bundle the complete
     `skills/codex-browser/` tree, including its reference files, plus
     `examples/` before `npm pack` or `npm publish`.
@@ -72,7 +72,7 @@ The `publish-npm` job uses npm Trusted Publishing. Before the first release, con
 
 The workflow uses GitHub-hosted runners, `id-token: write`, Node 24, npm >= 11.5.1, and npm's OIDC authentication path. `actions/setup-node` steps in the release workflow set `package-manager-cache: false` so release and publish jobs do not restore dependency caches. Do not add `NODE_AUTH_TOKEN` back to the publish step unless the project intentionally reverts to token-based publishing and updates this document at the same time.
 
-If npm publish fails after the GitHub Release is public, fix the publishing blocker and rerun the same release workflow from `main`. Do not rebuild or replace binaries manually. The rerun guard compares the already published npm package checksums, when present, against the current release assets before allowing `gh release upload --clobber`.
+If the first npm publish fails after GitHub publication, fix the npm blocker and rerun the failed job while the checksum artifact is available. A full workflow rerun verifies the public assets before continuing. If rebuilt binaries differ, investigate the mismatch and use a new version for changed binaries.
 
 CI and release jobs use explicit `timeout-minutes`, with tighter step timeouts around Rust tests and coverage. Keep those limits in place when editing workflows so a harness regression fails instead of consuming the default GitHub runner timeout.
 
@@ -138,7 +138,7 @@ npm run check:package
 Render and read the release notes before tagging:
 
 ```bash
-node scripts/render-release-notes.js --version X.Y.Z
+node scripts/render-release-notes.js --version X.Y.Z --strict-zh
 ```
 
 `npm prepack` stages the root `README.md`, `LICENSE`, `skills/`, and `examples/`

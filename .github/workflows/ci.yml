@@ -10,10 +10,24 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.head_ref || github.run_id }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-main-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (toolchain: 1.88.0)
+        with:
+          toolchain: "1.88.0"
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: node scripts/check-actions-pinned.js
+      - run: node scripts/check-release-contract.js
+      - run: node scripts/check-plugin-surface.js
+
   rust:
     runs-on: windows-latest
     timeout-minutes: 35
@@ -22,14 +36,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (toolchain: 1.88.0)
         with:
           toolchain: "1.88.0"
-          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
           components: clippy
-      - name: Check
-        shell: bash
-        run: cargo check --locked
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-test
       - name: Clippy
         shell: bash
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         timeout-minutes: 10
         shell: bash
@@ -52,6 +65,19 @@ jobs:
           files: lcov.info
           fail_ci_if_error: false
         continue-on-error: true
+
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (toolchain: 1.88.0)
+        with:
+          toolchain: "1.88.0"
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-build
       - name: Build x64
         shell: bash
         run: cargo build --locked --release --target x86_64-pc-windows-msvc
@@ -71,15 +97,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
-      - name: Check GitHub Action pins
-        shell: bash
-        run: node scripts/check-actions-pinned.js
-      - name: Check release automation contract
-        shell: bash
-        run: node scripts/check-release-contract.js
-      - name: Check plugin surface
-        shell: bash
-        run: node scripts/check-plugin-surface.js
+          package-manager-cache: false
       - name: Test npm installer helpers
         shell: bash
         run: |
@@ -111,6 +129,9 @@ jobs:
           toolchain: "1.88.0"
           targets: ${{ matrix.target }}
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-${{ matrix.target }}
       - name: Test Linux
         timeout-minutes: 10
         shell: bash
@@ -137,6 +158,9 @@ jobs:
           toolchain: "1.88.0"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-test-build
       - name: Test native relay
         timeout-minutes: 10
         run: cargo test --locked

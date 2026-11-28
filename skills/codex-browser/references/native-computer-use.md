@@ -4,9 +4,10 @@
 native runtimes:
 
 - `--surface native-browser --mode mcp` (default surface): Codex `node_repl`
-  (`codex-browser` in the plugin; Claude Code tool `mcp__codex-browser__js`).
-- `--surface computer --mode mcp`: Codex `cua_repl` (`codex-computer` in the
-  plugin; Claude Code tool `mcp__codex-computer__js`).
+  (`codex-browser` in the plugin).
+- `--surface computer --mode mcp`: Codex `cua_repl` (`codex-computer` in the plugin).
+
+Resolve `js`, `js_reset`, and the optional `turn_ended` hook from each service’s advertised catalog using the tool prefix assigned by your MCP host.
 
 ## Browser Use (`node_repl`)
 
@@ -69,7 +70,7 @@ reset the REPL or end the host turn.
   `turn_ended`. Follow backend cleanup documentation: unmarked agent-created
   tabs close, claimed user tabs are released and remain open, and existing
   persistent IAB/Dot tabs remain open unless explicitly closed.
-- Long-lived MCP hosts can call `turn_ended` (missing `hook_event_name` /
+- When the catalog exposes `turn_ended`, long-lived MCP hosts can call it (missing `hook_event_name` /
   `session_id` / `turn_id` are filled from the active turn context, and the
   bridge rotates `turn_id` after a successful matching acknowledgement).
 - A rejected hook retains the active context for exit cleanup. An unanswered

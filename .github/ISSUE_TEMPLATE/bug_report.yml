@@ -1,86 +1,48 @@
 name: Bug report
-description: Something isn't working as expected.
+description: Report an unexpected result from the native relay.
 labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: |
-        Thanks for taking the time to file a bug. Keep public issues free of screenshots, DOM snapshots, tab titles, full URLs from private pages, tokens, account IDs, and logged-in page content. Use GitHub private vulnerability reporting for sensitive repros.
-
-  - type: textarea
-    id: what-happened
+      value: Use a disposable example. Redact paths, tokens, account identifiers, private URLs and page contents. Report sensitive reproductions through private vulnerability reporting.
+  - type: dropdown
+    id: surface
     attributes:
-      label: What happened
-      description: A clear description of the bug, including which MCP tool was called and what response you got.
-      placeholder: |
-        I called codex_screenshot and got "attach failed for tab 5: ..."
+      label: Affected surface
+      options: [native-browser, computer]
     validations:
       required: true
-
+  - type: dropdown
+    id: client
+    attributes:
+      label: Client
+      options: [Claude Code, Cursor, Antigravity, CLI, Other]
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and architecture
+      placeholder: Ubuntu 24.04 arm64
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Bridge, Codex and client versions
+      description: Include `codex-browser-bridge --version`, the installed Codex version, and the client name and version.
+    validations:
+      required: true
   - type: textarea
     id: reproduction
     attributes:
       label: Steps to reproduce
-      placeholder: |
-        1. Start Codex Desktop and Chrome
-        2. Run `codex-browser-bridge --mode cli`
-        3. Type `tabs`
-        4. ...
+      description: Include the command or MCP call, expected behavior and actual result.
     validations:
       required: true
-
   - type: textarea
-    id: expected
+    id: diagnostics
     attributes:
-      label: Expected behavior
-    validations:
-      required: true
-
-  - type: input
-    id: bridge-version
-    attributes:
-      label: codex-browser-bridge version
-      description: Output of `codex-browser-bridge --version`
-      placeholder: v0.2.0
-    validations:
-      required: true
-
-  - type: input
-    id: codex-version
-    attributes:
-      label: Codex Desktop version
-    validations:
-      required: false
-
-  - type: input
-    id: chrome-version
-    attributes:
-      label: Chrome version
-    validations:
-      required: false
-
-  - type: input
-    id: windows-version
-    attributes:
-      label: Windows version
-      placeholder: Windows 11 Pro 10.0.26200
-    validations:
-      required: false
-
-  - type: textarea
-    id: discover-output
-    attributes:
-      label: Output of `codex-browser-bridge --mode discover`
-      description: Redact private pipe names or local identifiers before posting.
+      label: Redacted discover and doctor output
+      description: Run `codex-browser-bridge --surface SURFACE --mode discover` and repeat with `--mode doctor` for the affected surface. Remove private identifiers before posting.
       render: text
-    validations:
-      required: false
-
-  - type: textarea
-    id: logs
-    attributes:
-      label: Bridge logs
-      description: Stderr from the bridge (`[codex-bridge] ...` lines), with tokens, URLs, tab titles, DOM text, and account identifiers removed.
-      render: text
-    validations:
-      required: false
