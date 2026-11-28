@@ -1,0 +1,633 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+pub(super) const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(unix)]
+const CORE_ENV_VARS: &[&str] = &[
+    "HOME",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "USER",
+    "__CF_USER_TEXT_ENCODING",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+];
+
+#[cfg(windows)]
+const CORE_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SHELL",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERNAME",
+    "USERDOMAIN",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+];
+
+const CUSTOM_CA_ENV_VARS: &[&str] = &[
+    "CODEX_CA_CERTIFICATE",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO",
+    "CARGO_HTTP_CAINFO",
+    "PIP_CERT",
+    "BUNDLE_SSL_CA_CERT",
+    "npm_config_cafile",
+    "NPM_CONFIG_CAFILE",
+];
+
+const NON_INHERITABLE_ENV_VARS: &[&str] = &[
+    "CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN",
+    "NODE_REPL_AUTH_TOKEN",
+    "CODEX_GUARDIAN_DECISIONS_API_KEY",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NativeEnvVar {
+    Name(String),
+    Config {
+        name: String,
+        #[serde(default)]
+        source: Option<String>,
+    },
+}
+
+impl NativeEnvVar {
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::Config { name, .. } => name,
+        }
+    }
+
+    fn source(&self) -> Option<&str> {
+        match self {
+            Self::Name(_) => None,
+            Self::Config { source, .. } => source.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeServer {
+    Computer,
+    Browser,
+}
+
+impl NativeServer {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Computer => "cua_repl",
+            Self::Browser => "node_repl",
+        }
+    }
+
+    fn surface(self) -> &'static str {
+        match self {
+            Self::Computer => "computer",
+            Self::Browser => "native-browser",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LaunchRow {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    env_vars: Vec<NativeEnvVar>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    startup_timeout_sec: Option<f64>,
+    #[serde(default)]
+    startup_timeout_ms: Option<u64>,
+    #[serde(default)]
+    tool_timeout_sec: Option<f64>,
+    #[serde(default)]
+    enabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    disabled_tools: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ConfigSource {
+    ExplicitConfig { path: PathBuf },
+    CodexConfigToml { path: PathBuf },
+    BundledPluginCache { path: PathBuf, version: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Launch {
+    #[serde(skip)]
+    pub(super) server: NativeServer,
+    config_source: ConfigSource,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub env_vars: Vec<NativeEnvVar>,
+    pub cwd: Option<PathBuf>,
+    pub enabled: Option<bool>,
+    pub startup_timeout_sec: Option<f64>,
+    pub startup_timeout_ms: Option<u64>,
+    pub tool_timeout_sec: Option<f64>,
+    pub enabled_tools: Option<Vec<String>>,
+    pub disabled_tools: Option<Vec<String>>,
+}
+
+impl Launch {
+    /// Read the native host's launch configuration; never rewrite generated caches.
+    pub fn discover(server: NativeServer, explicit: Option<&Path>) -> Result<Self> {
+        if let Some(path) = explicit {
+            return Self::read(
+                server,
+                path,
+                ConfigSource::ExplicitConfig { path: path.into() },
+            );
+        }
+        let home = codex_home_dir();
+        // Explicit native MCP tables own runtime paths/display context. Cache
+        // templates can be stale or lack the host's current X11 environment.
+        let native_config = home.join("config.toml");
+        if native_config.is_file() {
+            let text = std::fs::read_to_string(&native_config)
+                .context("read Codex native configuration")?;
+            let document: toml::Value = toml::from_str(&text).map_err(|err: toml::de::Error| {
+                let line = err.span().map(|span| {
+                    text.as_bytes()[..span.start.min(text.len())]
+                        .iter()
+                        .filter(|b| **b == b'\n')
+                        .count()
+                        + 1
+                });
+                anyhow::anyhow!(
+                    "invalid Codex configuration TOML{}",
+                    line.map(|line| format!(" at line {line}"))
+                        .unwrap_or_default()
+                )
+            })?;
+            if let Some(row) = document
+                .get("mcp_servers")
+                .and_then(|v| v.get(server.name()))
+            {
+                return Self::from_row(
+                    server,
+                    serde_json::to_value(row)?,
+                    ConfigSource::CodexConfigToml {
+                        path: native_config,
+                    },
+                );
+            }
+        }
+        if matches!(server, NativeServer::Browser) {
+            bail!("native node_repl launch configuration unavailable; configure [mcp_servers.node_repl] in Codex or pass --native-config <MCP JSON>");
+        }
+        let cache = home.join("plugins/cache/openai-bundled/unified-computer-use");
+        if let Some((version, path)) = newest_plugin_file(&cache, Path::new(".mcp.json")) {
+            let source = ConfigSource::BundledPluginCache {
+                path: path.clone(),
+                version,
+            };
+            return Self::read(server, &path, source);
+        }
+        bail!("installed native cua_repl launch configuration unavailable; start the native app or pass --native-config <MCP JSON>");
+    }
+
+    fn read(server: NativeServer, path: &Path, source: ConfigSource) -> Result<Self> {
+        let text = std::fs::read_to_string(path).context("read native MCP configuration")?;
+        let document: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+        let row = document
+            .get("mcpServers")
+            .and_then(|table| table.get(server.name()))
+            .with_context(|| {
+                format!(
+                    "native configuration must contain mcpServers.{}",
+                    server.name()
+                )
+            })?;
+        Self::from_row(server, row.clone(), source)
+    }
+
+    fn from_row(server: NativeServer, row: Value, config_source: ConfigSource) -> Result<Self> {
+        let row: LaunchRow = serde_json::from_value(row)?;
+        let launch = Self {
+            server,
+            config_source,
+            command: row.command,
+            args: row.args,
+            env: row.env,
+            env_vars: row.env_vars,
+            cwd: row.cwd,
+            enabled: row.enabled,
+            startup_timeout_sec: row.startup_timeout_sec,
+            startup_timeout_ms: row.startup_timeout_ms,
+            tool_timeout_sec: row.tool_timeout_sec,
+            enabled_tools: row.enabled_tools,
+            disabled_tools: row.disabled_tools,
+        };
+        launch.validated()
+    }
+
+    fn validated(self) -> Result<Self> {
+        if self.enabled == Some(false) {
+            bail!(
+                "native {} launch configuration is disabled",
+                self.server.name()
+            );
+        }
+        let command = Path::new(&self.command);
+        if command.is_absolute() && !command.is_file() {
+            bail!("native command must identify an installed executable");
+        }
+        let environment = self.environment()?;
+        if matches!(self.server, NativeServer::Computer) {
+            if let Some(repl) = env_value(&environment, "CUA_REPL_NODE_REPL_PATH") {
+                let repl = Path::new(repl);
+                if !repl.is_absolute() || !repl.is_file() {
+                    bail!("native NodeREPL executable unavailable");
+                }
+            }
+        }
+        if let Some(value) = self.startup_timeout_sec {
+            if !value.is_finite() || value < 0.0 {
+                bail!("native startup_timeout_sec must be finite and nonnegative");
+            }
+        }
+        if let Some(value) = self.tool_timeout_sec {
+            if !value.is_finite() || value < 0.0 {
+                bail!("native tool_timeout_sec must be finite and nonnegative");
+            }
+        }
+        let _ = self.startup_timeout()?;
+        let _ = self.tool_timeout()?;
+        Ok(self)
+    }
+
+    pub(super) fn environment(&self) -> Result<BTreeMap<OsString, OsString>> {
+        let mut environment = CORE_ENV_VARS
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
+            .collect::<BTreeMap<_, _>>();
+
+        for env_var in &self.env_vars {
+            match env_var.source() {
+                None | Some("local") => {}
+                Some("remote") => bail!(
+                    "env_vars entry '{}' uses source 'remote', which requires remote MCP stdio",
+                    env_var.name()
+                ),
+                Some(source) => {
+                    bail!("unsupported env_vars source '{source}'; expected 'local' or 'remote'")
+                }
+            }
+            if is_non_inheritable_env_var(env_var.name()) {
+                continue;
+            }
+            if let Some(value) = std::env::var_os(env_var.name()) {
+                insert_env(&mut environment, env_var.name(), value);
+            }
+        }
+
+        for name in CUSTOM_CA_ENV_VARS {
+            let Some(value) = std::env::var_os(name) else {
+                continue;
+            };
+            if value.is_empty() {
+                continue;
+            }
+            let value = std::path::absolute(PathBuf::from(value))?.into_os_string();
+            insert_env(&mut environment, name, value);
+        }
+        for (name, value) in &self.env {
+            insert_env(&mut environment, name, value.into());
+        }
+        environment.retain(|name, _| {
+            name.to_str()
+                .is_none_or(|name| !is_non_inheritable_env_var(name))
+        });
+        Ok(environment)
+    }
+
+    pub(super) fn startup_timeout(&self) -> Result<Duration> {
+        match (self.startup_timeout_sec, self.startup_timeout_ms) {
+            (Some(seconds), _) => Duration::try_from_secs_f64(seconds)
+                .context("native startup_timeout_sec is invalid"),
+            (None, Some(millis)) => Ok(Duration::from_millis(millis)),
+            (None, None) => Ok(DEFAULT_START_TIMEOUT),
+        }
+    }
+
+    pub(super) fn tool_timeout(&self) -> Result<Duration> {
+        self.tool_timeout_sec
+            .map(|seconds| {
+                Duration::try_from_secs_f64(seconds).context("native tool_timeout_sec is invalid")
+            })
+            .transpose()
+            .map(|timeout| timeout.unwrap_or(DEFAULT_TOOL_TIMEOUT))
+    }
+
+    pub(super) fn tool_policy(&self) -> ToolPolicy {
+        ToolPolicy {
+            enabled: self
+                .enabled_tools
+                .as_ref()
+                .map(|tools| tools.iter().cloned().collect()),
+            disabled: self
+                .disabled_tools
+                .as_ref()
+                .map(|tools| tools.iter().cloned().collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn command(&self) -> Result<process_wrap::tokio::CommandWrap> {
+        let environment = self.environment()?;
+        let cwd = std::path::absolute(self.cwd.as_deref().unwrap_or(Path::new(".")))
+            .context("resolve native working directory")?;
+        let program = resolve_program(&self.command, &environment, &cwd)?;
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(&self.args)
+            .env_clear()
+            .envs(&environment)
+            .current_dir(&cwd)
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let mut command = process_wrap::tokio::CommandWrap::from(command);
+        #[cfg(windows)]
+        command.wrap(process_wrap::tokio::JobObject);
+        #[cfg(unix)]
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        command.wrap(process_wrap::tokio::KillOnDrop);
+        Ok(command)
+    }
+
+    pub fn summary(&self) -> Value {
+        let mut out = json!({
+            "surface":self.server.surface(),"status":"launch_configuration_found",
+            "config_source":self.config_source,"command":self.command,"args":self.args,"cwd":self.cwd,
+            "env_keys":self.env.keys().collect::<Vec<_>>(),
+            "env_vars":self.env_vars.iter().map(NativeEnvVar::name).collect::<Vec<_>>(),
+            "enabled":self.enabled.unwrap_or(true),
+            "startup_timeout":self.startup_timeout().ok(),
+            "tool_timeout":self.tool_timeout().ok(),
+            "enabled_tools":self.enabled_tools,
+            "disabled_tools":self.disabled_tools,
+            "live_support":"not established by discovery"
+        });
+        if matches!(self.server, NativeServer::Browser) {
+            if let Ok(env) = self.environment() {
+                let has = |target: &str| env_value(&env, target).is_some();
+                out["browser_access_env"] = json!({
+                    "executor_id": has("BROWSER_USE_ACCESS_EXECUTOR_ID"),
+                    "pipe_path": has("BROWSER_USE_ACCESS_PIPE_PATH"),
+                    "verifying_identity": has("BROWSER_USE_ACCESS_VERIFYING_IDENTITY")
+                });
+            }
+            let (client_path, plugins) = discover_browser_client();
+            out["browser_client_url"] = json!(client_path.as_deref().map(path_to_file_url));
+            out["browser_client"] = json!(client_path);
+            if !plugins.is_empty() {
+                out["browser_plugins"] = json!(plugins);
+            }
+        }
+        out
+    }
+}
+
+fn codex_home_dir() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .unwrap_or_default(),
+            )
+            .join(".codex")
+        })
+}
+
+pub(super) fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let raw = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/")
+    };
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => encoded.push_str("%5C"),
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            '%' => encoded.push_str("%25"),
+            _ => encoded.push(ch),
+        }
+    }
+    #[cfg(windows)]
+    if encoded.starts_with("//") {
+        return format!("file:{encoded}");
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+/// Discover the installed Codex `browser` / `chrome` plugin `browser-client.mjs`
+/// entry point under `<CODEX_HOME>/plugins/cache/openai-bundled/` so non-Codex
+/// MCP hosts can bootstrap `setupBrowserRuntime()` without guessing paths.
+fn discover_browser_client() -> (Option<PathBuf>, BTreeMap<String, String>) {
+    let mut plugins = BTreeMap::new();
+    let mut selected: Option<PathBuf> = None;
+    let home = codex_home_dir();
+    let base = home.join("plugins").join("cache").join("openai-bundled");
+    for plugin in ["browser", "chrome"] {
+        let dir = base.join(plugin);
+        if let Some((version, candidate)) =
+            newest_plugin_file(&dir, Path::new("scripts/browser-client.mjs"))
+        {
+            plugins.insert(plugin.to_string(), version);
+            if selected.is_none() {
+                selected = Some(candidate);
+            }
+        }
+    }
+    (selected, plugins)
+}
+
+fn newest_plugin_file(dir: &Path, relative: &Path) -> Option<(String, PathBuf)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let version = entry.file_name().into_string().ok()?;
+            let path = entry.path().join(relative);
+            let metadata = std::fs::metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let segments: Vec<u64> = version
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            Some((
+                (
+                    version != "latest",
+                    segments,
+                    metadata.modified().ok(),
+                    version,
+                ),
+                path,
+            ))
+        })
+        .max()
+        .map(|((_, _, _, version), path)| (version, path))
+}
+
+fn env_key_matches(key: &OsStr, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
+}
+
+fn env_value<'a>(env: &'a BTreeMap<OsString, OsString>, name: &str) -> Option<&'a OsString> {
+    env.iter()
+        .find(|(key, _)| env_key_matches(key, name))
+        .map(|(_, value)| value)
+}
+
+fn insert_env(env: &mut BTreeMap<OsString, OsString>, name: &str, value: OsString) {
+    #[cfg(windows)]
+    env.retain(|key, _| !env_key_matches(key, name));
+    env.insert(name.into(), value);
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ToolPolicy {
+    pub(super) enabled: Option<BTreeSet<String>>,
+    pub(super) disabled: BTreeSet<String>,
+}
+
+impl ToolPolicy {
+    pub(super) fn allows(&self, name: &str) -> bool {
+        self.enabled
+            .as_ref()
+            .is_none_or(|enabled| enabled.contains(name))
+            && !self.disabled.contains(name)
+    }
+
+    pub(super) fn filter_catalog(&self, result: &mut Value) {
+        if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| self.allows(name))
+            });
+        }
+    }
+}
+
+fn is_non_inheritable_env_var(name: &str) -> bool {
+    NON_INHERITABLE_ENV_VARS
+        .iter()
+        .any(|restricted| env_key_matches(OsStr::new(name), restricted))
+}
+
+#[cfg(unix)]
+pub(super) fn resolve_program(
+    program: &str,
+    _environment: &BTreeMap<OsString, OsString>,
+    _cwd: &Path,
+) -> Result<OsString> {
+    Ok(OsString::from(program))
+}
+
+#[cfg(windows)]
+pub(super) fn resolve_program(
+    program: &str,
+    environment: &BTreeMap<OsString, OsString>,
+    cwd: &Path,
+) -> Result<OsString> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return Ok(path.into());
+    }
+    let qualified = path.components().count() > 1;
+    let directories = if qualified {
+        vec![cwd.to_owned()]
+    } else {
+        env_value(environment, "PATH")
+            .map(|value| std::env::split_paths(value).collect())
+            .unwrap_or_default()
+    };
+    let extensions = env_value(environment, "PATHEXT")
+        .map(|value| value.to_string_lossy())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD".into());
+    for directory in directories {
+        let candidate = cwd.join(directory).join(path);
+        if path.extension().is_some() {
+            if candidate.is_file() {
+                return Ok(candidate.into());
+            }
+        } else {
+            for extension in extensions
+                .split(';')
+                .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\']))
+            {
+                let mut file = candidate.clone().into_os_string();
+                file.push(extension);
+                if Path::new(&file).is_file() {
+                    return Ok(file);
+                }
+            }
+        }
+    }
+    bail!("native command unavailable on configured PATH")
+}

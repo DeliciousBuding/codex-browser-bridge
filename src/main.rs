@@ -45,10 +45,15 @@ struct Args {
     command: Option<cli::Command>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     logging::init();
-    let result = run().await;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // The host can keep stdin open after the worker exits. Tokio's blocking
+    // stdin reader cannot be cancelled, even after the relay releases it.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     if let Err(error) = &result {
         native::print_rpc_error(error)?;
     }

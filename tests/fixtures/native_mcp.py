@@ -51,6 +51,8 @@ for line in sys.stdin:
     row = json.loads(line)
     with (root / "frames.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row) + "\n")
+    if row.get("method") == "fixture/exit":
+        sys.exit(0)
     if "id" not in row:
         continue
     if row["method"] == "initialize":
@@ -118,9 +120,9 @@ for line in sys.stdin:
                     reply["result"] = {"isError": True, "content": []}
                 print(json.dumps(reply), flush=True)
                 continue
-        if row.get("params", {}).get("name") == "js" and os.environ.get(
-            "BRIDGE_NATIVE_FIXTURE_RPC_ERROR"
-        ):
+        if row.get("params", {}).get("name") == "js" and row["params"].get(
+            "arguments", {}
+        ).get("code") == "fixture/rpc-error":
             print(json.dumps({
                 "jsonrpc": "2.0", "id": row["id"],
                 "error": {"code": -32603, "message": "synthetic\nRPC error",

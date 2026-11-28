@@ -1,20 +1,45 @@
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     path::Path,
     process::{Command, Stdio},
     sync::{mpsc, OnceLock},
     time::{Duration, Instant},
 };
 
+// File capture lets the test enforce the exit deadline even with large output.
+fn run_output(command: &mut Command, input: &[u8]) -> std::process::Output {
+    let mut stdout = tempfile::tempfile().unwrap();
+    let mut stderr = tempfile::tempfile().unwrap();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let status = wait(&mut child, Duration::from_secs(25));
+    fn contents(file: &mut std::fs::File) -> Vec<u8> {
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+    std::process::Output {
+        status,
+        stdout: contents(&mut stdout),
+        stderr: contents(&mut stderr),
+    }
+}
+
 fn python_executable() -> &'static str {
     static PYTHON: OnceLock<String> = OnceLock::new();
     PYTHON.get_or_init(|| {
         let python = if cfg!(windows) { "python" } else { "python3" };
-        let output = Command::new(python)
-            .args(["-c", "import sys; print(sys.executable)"])
-            .output()
-            .unwrap();
+        let output = run_output(
+            Command::new(python).args(["-c", "import sys; print(sys.executable)"]),
+            b"",
+        );
         assert!(output.status.success());
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     })
@@ -66,7 +91,6 @@ impl Fixture {
                 "BRIDGE_NATIVE_FIXTURE_LOOP_CATALOG",
                 "BRIDGE_NATIVE_FIXTURE_IMAGE_RESULT",
                 "BRIDGE_NATIVE_FIXTURE_PROTOCOL",
-                "BRIDGE_NATIVE_FIXTURE_RPC_ERROR",
                 "BRIDGE_NATIVE_FIXTURE_END_ERROR",
                 "NODE_REPL_AUTH_TOKEN"
             ],
@@ -238,11 +262,12 @@ fn native_browser_discovers_its_own_toml_launch_row() {
         .unwrap();
     };
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
-            .args(["--surface", "native-browser", "--mode", "doctor"])
-            .env("CODEX_HOME", fixture.root.path())
-            .output()
-            .unwrap()
+        run_output(
+            Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
+                .args(["--surface", "native-browser", "--mode", "doctor"])
+                .env("CODEX_HOME", fixture.root.path()),
+            b"",
+        )
     };
     write_config(json!({"cua_repl": computer}));
     let missing = run();
@@ -445,13 +470,13 @@ fn native_doctor_catalog_timeout_exits_and_terminates_the_owned_tree() {
 #[test]
 fn native_doctor_rejects_repeated_catalog_cursor_and_cleans_up() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["--mode", "doctor"])
-        .env("BRIDGE_NATIVE_FIXTURE_LOOP_CATALOG", "1")
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .args(["--mode", "doctor"])
+            .env("BRIDGE_NATIVE_FIXTURE_LOOP_CATALOG", "1"),
+        b"",
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("repeated pagination cursor"), "{stderr}");
@@ -461,13 +486,13 @@ fn native_doctor_rejects_repeated_catalog_cursor_and_cleans_up() {
 #[test]
 fn native_cli_tools_rejects_repeated_catalog_cursor_and_cleans_up() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .arg("tools")
-        .env("BRIDGE_NATIVE_FIXTURE_LOOP_CATALOG", "1")
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .arg("tools")
+            .env("BRIDGE_NATIVE_FIXTURE_LOOP_CATALOG", "1"),
+        b"",
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("repeated pagination cursor"), "{stderr}");
@@ -477,12 +502,7 @@ fn native_cli_tools_rejects_repeated_catalog_cursor_and_cleans_up() {
 #[test]
 fn native_cli_rejects_disabled_tool_without_forwarding_it() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["call", "js_reset", "{}"])
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = run_output(fixture.command().args(["call", "js_reset", "{}"]), b"");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -509,11 +529,12 @@ fn native_cli_skips_a_disabled_turn_ended_cleanup_call() {
     row["disabled_tools"] = json!([]);
     std::fs::write(&config_path, config.to_string()).unwrap();
 
-    let output = fixture
-        .command()
-        .args(["call", "js", r#"{"code":"synthetic response"}"#])
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .args(["call", "js", r#"{"code":"synthetic response"}"#]),
+        b"",
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -532,14 +553,15 @@ fn native_cli_skips_a_disabled_turn_ended_cleanup_call() {
 fn native_cli_image_dir_writes_native_image_bytes() {
     let fixture = Fixture::new();
     let image_dir = fixture.root.path().join("images");
-    let output = fixture
-        .command()
-        .args(["--image-dir"])
-        .arg(&image_dir)
-        .args(["call", "js", r#"{"code":"synthetic image"}"#])
-        .env("BRIDGE_NATIVE_FIXTURE_IMAGE_RESULT", "1")
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .args(["--image-dir"])
+            .arg(&image_dir)
+            .args(["call", "js", r#"{"code":"synthetic image"}"#])
+            .env("BRIDGE_NATIVE_FIXTURE_IMAGE_RESULT", "1"),
+        b"",
+    );
     assert!(output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["content"][0]["data"], "aGVsbG8=");
@@ -552,29 +574,36 @@ fn native_cli_image_dir_writes_native_image_bytes() {
 }
 
 #[test]
-fn native_cli_preserves_structured_rpc_errors_and_cleans_up() {
+fn native_cli_batch_preserves_structured_rpc_errors_and_stops() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["call", "js", r#"{"code":"synthetic"}"#])
-        .env("BRIDGE_NATIVE_FIXTURE_RPC_ERROR", "1")
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture.command().arg("batch"),
+        b"{\"name\":\"js\"}\n{\"name\":\"js\",\"arguments\":{\"code\":\"fixture/rpc-error\"}}\n",
+    );
     assert!(!output.status.success());
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let frames = fixture.frames();
+    let calls: Vec<_> = frames
+        .iter()
+        .filter(|row| row["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["content"][0]["text"], "synthetic response");
     assert_eq!(
-        response["error"],
+        rows[1],
         json!({
+            "jsonrpc":"2.0", "id": calls[1]["id"], "_meta":{"nativeError":true}, "error":{
             "code": -32603, "message": "synthetic\nRPC error",
             "data": {"native": ["line 1\n\tline 2", {"keep": true}]}
+            }
         })
     );
-    assert_eq!(response["_meta"]["nativeError"], true);
-    assert!(fixture
-        .frames()
-        .iter()
-        .any(|frame| frame["params"]["name"] == "turn_ended"));
+    assert_eq!(calls[2]["params"]["name"], "turn_ended");
+    assert_eq!(calls[2]["params"]["arguments"]["hook_event_name"], "Stop");
     fixture.assert_processes_exited();
 }
 
@@ -591,13 +620,13 @@ fn native_cli_checks_initialize_protocol_before_sending_initialized() {
         ("<missing>", false),
     ] {
         let fixture = Fixture::new();
-        let output = fixture
-            .command()
-            .args(["--mode", "doctor"])
-            .env("BRIDGE_NATIVE_FIXTURE_PROTOCOL", version)
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
+        let output = run_output(
+            fixture
+                .command()
+                .args(["--mode", "doctor"])
+                .env("BRIDGE_NATIVE_FIXTURE_PROTOCOL", version),
+            b"",
+        );
         assert_eq!(
             output.status.success(),
             supported,
@@ -626,16 +655,9 @@ fn native_cli_checks_initialize_protocol_before_sending_initialized() {
 #[test]
 fn native_cli_batch_confirms_explicit_turn_end_and_rotates_the_next_turn() {
     let fixture = Fixture::new();
-    let mut child = fixture
+    let output = run_output(fixture
         .command()
-        .arg("batch")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(
-        b"{\"name\":\"js\",\"arguments\":{\"code\":\"1\"}}\n{\"name\":\"turn_ended\",\"arguments\":{}}\n{\"name\":\"js\",\"arguments\":{\"code\":\"2\"}}\n"
-    ).unwrap();
-    let output = child.wait_with_output().unwrap();
+        .arg("batch"), b"{\"name\":\"js\",\"arguments\":{\"code\":\"1\"}}\n{\"name\":\"turn_ended\",\"arguments\":{}}\n{\"name\":\"js\",\"arguments\":{\"code\":\"2\"}}\n");
     assert!(
         output.status.success(),
         "{}",
@@ -665,17 +687,10 @@ fn native_cli_does_not_replay_a_timed_out_explicit_turn_end() {
     let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     config["mcpServers"]["cua_repl"]["tool_timeout_sec"] = json!(0.1);
     std::fs::write(&path, config.to_string()).unwrap();
-    let mut child = fixture
+    let output = run_output(fixture
         .command()
         .arg("batch")
-        .env("BRIDGE_NATIVE_FIXTURE_HANG_CLEANUP", "1")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(
-        b"{\"name\":\"js\",\"arguments\":{\"code\":\"1\"}}\n{\"name\":\"turn_ended\",\"arguments\":{}}\n"
-    ).unwrap();
-    let output = child.wait_with_output().unwrap();
+        .env("BRIDGE_NATIVE_FIXTURE_HANG_CLEANUP", "1"), b"{\"name\":\"js\",\"arguments\":{\"code\":\"1\"}}\n{\"name\":\"turn_ended\",\"arguments\":{}}\n");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("turn_ended outcome unknown and not replayed"));
@@ -697,17 +712,10 @@ fn native_cli_does_not_replay_a_timed_out_explicit_turn_end() {
 fn native_cli_retains_rejected_explicit_turns_for_exit_cleanup() {
     for mode in ["rpc", "tool"] {
         let fixture = Fixture::new();
-        let mut child = fixture
+        let output = run_output(fixture
             .command()
             .arg("batch")
-            .env("BRIDGE_NATIVE_FIXTURE_END_ERROR", mode)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(
-            b"{\"name\":\"js\",\"arguments\":{\"code\":\"1\"}}\n{\"name\":\"turn_ended\",\"arguments\":{}}\n"
-        ).unwrap();
-        let output = child.wait_with_output().unwrap();
+            .env("BRIDGE_NATIVE_FIXTURE_END_ERROR", mode), b"{\"name\":\"js\",\"arguments\":{\"code\":\"1\"}}\n{\"name\":\"turn_ended\",\"arguments\":{}}\n");
         assert!(!output.status.success());
         let frames = fixture.frames();
         let endings: Vec<_> = frames
@@ -738,23 +746,15 @@ fn native_cli_retains_rejected_explicit_turns_for_exit_cleanup() {
 fn native_cli_batch_image_dir_writes_native_image_bytes() {
     let fixture = Fixture::new();
     let image_dir = fixture.root.path().join("batch-images");
-    let mut child = fixture
-        .command()
-        .args(["--image-dir"])
-        .arg(&image_dir)
-        .arg("batch")
-        .env("BRIDGE_NATIVE_FIXTURE_IMAGE_RESULT", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"name\":\"js\",\"arguments\":{\"code\":\"synthetic image\"}}\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .args(["--image-dir"])
+            .arg(&image_dir)
+            .arg("batch")
+            .env("BRIDGE_NATIVE_FIXTURE_IMAGE_RESULT", "1"),
+        b"{\"name\":\"js\",\"arguments\":{\"code\":\"synthetic image\"}}\n",
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -780,13 +780,14 @@ fn native_cli_batch_image_dir_writes_native_image_bytes() {
 #[test]
 fn native_ca_environment_paths_are_absolute_and_non_inheritable_values_are_scrubbed() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["--mode", "doctor"])
-        .current_dir(fixture.root.path())
-        .env("SSL_CERT_FILE", "relative-ca.pem")
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .args(["--mode", "doctor"])
+            .current_dir(fixture.root.path())
+            .env("SSL_CERT_FILE", "relative-ca.pem"),
+        b"",
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -812,12 +813,13 @@ fn native_ca_environment_paths_are_absolute_and_non_inheritable_values_are_scrub
 #[test]
 fn native_cli_and_doctor_apply_host_catalog_filters() {
     let fixture = Fixture::new();
-    let tools = fixture
-        .command()
-        .arg("tools")
-        .env("BRIDGE_NATIVE_FIXTURE_PAGINATE_CATALOG", "1")
-        .output()
-        .unwrap();
+    let tools = run_output(
+        fixture
+            .command()
+            .arg("tools")
+            .env("BRIDGE_NATIVE_FIXTURE_PAGINATE_CATALOG", "1"),
+        b"",
+    );
     assert!(tools.status.success());
     let tools: Value = serde_json::from_slice(&tools.stdout).unwrap();
     assert_eq!(
@@ -835,12 +837,13 @@ fn native_cli_and_doctor_apply_host_catalog_filters() {
         .any(|frame| { frame["method"] == "tools/list" && frame["params"]["cursor"] == "page-2" }));
 
     let before_doctor = fixture.frames().len();
-    let doctor = fixture
-        .command()
-        .args(["--mode", "doctor"])
-        .env("BRIDGE_NATIVE_FIXTURE_PAGINATE_CATALOG", "1")
-        .output()
-        .unwrap();
+    let doctor = run_output(
+        fixture
+            .command()
+            .args(["--mode", "doctor"])
+            .env("BRIDGE_NATIVE_FIXTURE_PAGINATE_CATALOG", "1"),
+        b"",
+    );
     assert!(doctor.status.success());
     let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
     assert_eq!(doctor["tools"], json!(["js", "turn_ended"]));
@@ -951,7 +954,7 @@ fn native_rejects_browser_options_and_mode_command_conflicts_before_startup() {
         vec!["--image-dir", "captures", "tools"],
         vec!["--omit-inline-images", "call", "js", "{}"],
     ] {
-        let output = fixture.command().args(arguments).output().unwrap();
+        let output = run_output(fixture.command().args(arguments), b"");
         assert!(!output.status.success());
         assert!(!fixture.root.path().join("pids.json").exists());
     }
@@ -965,11 +968,12 @@ fn malformed_codex_config_toml_redacts_source_line() {
         "secret_token = \"private-secret-value\"\n[broken\n",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
-        .args(["--surface", "native-browser", "--mode", "discover"])
-        .env("CODEX_HOME", dir.path())
-        .output()
-        .unwrap();
+    let output = run_output(
+        Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
+            .args(["--surface", "native-browser", "--mode", "discover"])
+            .env("CODEX_HOME", dir.path()),
+        b"",
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -988,12 +992,13 @@ fn native_surfaces_ignore_invalid_browser_toml_in_cwd() {
         "not_valid_toml = [\n",
     )
     .unwrap();
-    let output = fixture
-        .command()
-        .current_dir(fixture.root.path())
-        .args(["--mode", "discover"])
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .current_dir(fixture.root.path())
+            .args(["--mode", "discover"]),
+        b"",
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -1008,11 +1013,12 @@ fn removed_legacy_cli_mode_and_browser_surface_are_rejected_before_discovery() {
         vec!["--surface", "native-browser", "--mode", "cli"],
         vec!["--surface", "browser", "--mode", "discover"],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
-            .args(args)
-            .env("CODEX_HOME", empty_home.path())
-            .output()
-            .unwrap();
+        let out = run_output(
+            Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
+                .args(args)
+                .env("CODEX_HOME", empty_home.path()),
+            b"",
+        );
         assert!(!out.status.success());
     }
 }
@@ -1020,12 +1026,10 @@ fn removed_legacy_cli_mode_and_browser_surface_are_rejected_before_discovery() {
 #[test]
 fn native_image_dir_conflict_error_identifies_the_required_command() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["--image-dir", "captures", "tools"])
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture.command().args(["--image-dir", "captures", "tools"]),
+        b"",
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1038,12 +1042,12 @@ fn native_image_dir_conflict_error_identifies_the_required_command() {
 #[test]
 fn native_omit_inline_images_requires_an_image_directory() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["--omit-inline-images", "call", "js", "{}"])
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = run_output(
+        fixture
+            .command()
+            .args(["--omit-inline-images", "call", "js", "{}"]),
+        b"",
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1075,11 +1079,7 @@ fn native_launch_resolves_command_from_launch_row_path_and_preserves_pathext() {
     row["env"]["PATHEXT"] = json!(".SYNTHETIC;.CMD");
     std::fs::write(&config_path, config.to_string()).unwrap();
 
-    let output = fixture
-        .command()
-        .args(["--mode", "doctor"])
-        .output()
-        .unwrap();
+    let output = run_output(fixture.command().args(["--mode", "doctor"]), b"");
     assert!(
         output.status.success(),
         "{}",
@@ -1118,4 +1118,119 @@ fn native_cli_sigterm_during_startup_terminates_tree_without_inventing_a_turn() 
             .all(|row| row["method"] != "tools/call"),
         "startup interruption invented an executing turn"
     );
+}
+
+#[test]
+fn native_worker_exit_with_host_stdin_open_reaps_tree() {
+    let fixture = Fixture::new();
+    let mut child = fixture.command().spawn().unwrap();
+    let mut held_open = child.stdin.take().unwrap();
+    writeln!(held_open, "{}", json!({"id":1,"method":"fixture/exit"})).unwrap();
+    assert!(!wait(&mut child, Duration::from_secs(5)).success());
+    fixture.assert_processes_exited();
+    drop(held_open);
+}
+
+#[test]
+fn discovery_prefers_numeric_cache_versions_and_reports_provenance() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let cache = root.join("plugins/cache/openai-bundled");
+    for plugin in ["unified-computer-use", "browser"] {
+        for (i, v) in ["26.10", "26.9", "latest"].into_iter().enumerate() {
+            let dir = cache.join(plugin).join(v);
+            std::fs::create_dir_all(dir.join("scripts")).unwrap();
+            let file = if plugin == "browser" {
+                dir.join("scripts/browser-client.mjs")
+            } else {
+                dir.join(".mcp.json")
+            };
+            std::fs::copy(root.join("config.json"), &file).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + i as u64))
+                .unwrap();
+        }
+    }
+    let discover = |surface| {
+        let out = run_output(
+            Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
+                .env("CODEX_HOME", root)
+                .args(["--mode", "discover", "--surface", surface]),
+            b"",
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let report = discover("computer");
+    let source = &report["config_source"];
+    assert_eq!(source["kind"], "bundled_plugin_cache");
+    assert_eq!(source["version"], "26.10");
+    assert_eq!(
+        Path::new(source["path"].as_str().unwrap()),
+        cache.join("unified-computer-use/26.10/.mcp.json")
+    );
+    std::fs::write(
+        root.join("config.toml"),
+        "[mcp_servers.node_repl]\ncommand='node_repl'\n",
+    )
+    .unwrap();
+    let browser = discover("native-browser");
+    assert_eq!(
+        browser["config_source"],
+        json!({"kind":"codex_config_toml","path":root.join("config.toml")})
+    );
+    assert_eq!(browser["browser_plugins"]["browser"], "26.10");
+}
+
+#[test]
+fn native_cli_batch_can_end_one_of_two_explicit_turns() {
+    let fixture = Fixture::new();
+    let inputs = [
+        json!({"name":"js","_meta":{"x-codex-turn-metadata":{"session_id":"s","turn_id":"a"}}}),
+        json!({"name":"js","_meta":{"x-codex-turn-metadata":{"session_id":"s","turn_id":"b"}}}),
+        json!({"name":"turn_ended","arguments":{"session_id":"s","turn_id":"a"}}),
+        json!({"name":"js"}),
+    ];
+    let batch = inputs
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = run_output(fixture.command().arg("batch"), batch.as_bytes());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frames = fixture.frames();
+    let calls: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "tools/call")
+        .map(|f| {
+            (
+                f["params"]["name"].as_str().unwrap(),
+                f["params"]["_meta"]["x-codex-turn-metadata"]["turn_id"]
+                    .as_str()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("js", "a"),
+            ("js", "b"),
+            ("turn_ended", "a"),
+            ("js", "b"),
+            ("turn_ended", "b")
+        ]
+    );
+    fixture.assert_processes_exited();
 }

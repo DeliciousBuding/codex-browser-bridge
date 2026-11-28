@@ -1,6 +1,17 @@
-use super::*;
+use super::{client::*, launch::*, relay::*, transport::*};
+use anyhow::Result;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::{collections::BTreeMap, ffi::OsString};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use uuid::Uuid;
 
 #[test]
 fn native_launch_preserves_host_policy_environment_and_working_directory() {
@@ -30,7 +41,7 @@ fn native_launch_preserves_host_policy_environment_and_working_directory() {
     }}});
     let path = directory.path().join("native.json");
     std::fs::write(&path, configuration.to_string()).unwrap();
-    let launch = Launch::read(NativeServer::Computer, &path).unwrap();
+    let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
     assert_eq!(launch.command, executable.to_string_lossy());
     assert_eq!(launch.args, ["native-entry.mjs"]);
     assert_eq!(launch.cwd.as_deref(), Some(directory.path()));
@@ -60,7 +71,7 @@ fn tool_timeout_defaults_to_codex_cli_values() {
     }}});
     let path = directory.path().join("native.json");
     std::fs::write(&path, configuration.to_string()).unwrap();
-    let launch = Launch::read(NativeServer::Computer, &path).unwrap();
+    let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
     assert_eq!(launch.startup_timeout().unwrap(), Duration::from_secs(30));
     assert_eq!(launch.tool_timeout().unwrap(), Duration::from_secs(300));
 }
@@ -99,7 +110,7 @@ fn native_launch_rejects_invalid_absolute_command_and_timeouts() {
     ] {
         let path = directory.path().join(format!("{name}.json"));
         std::fs::write(&path, json!({"mcpServers":{"cua_repl":row}}).to_string()).unwrap();
-        let error = Launch::read(NativeServer::Computer, &path).unwrap_err();
+        let error = Launch::discover(NativeServer::Computer, Some(&path)).unwrap_err();
         assert!(error.to_string().contains(expected), "{name}: {error:#}");
     }
 }
@@ -108,19 +119,22 @@ fn native_launch_rejects_invalid_absolute_command_and_timeouts() {
 #[test]
 fn windows_program_resolution_uses_constructed_path() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = directory.path().join("native-probe.exe");
+    let executable = directory.path().join("native-probe.probe");
     std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
-    let environment = BTreeMap::from([(
-        OsString::from("PATH"),
-        directory.path().as_os_str().to_os_string(),
-    )]);
+    let environment = BTreeMap::from([
+        (
+            OsString::from("Path"),
+            directory.path().as_os_str().to_os_string(),
+        ),
+        ("PathExt".into(), ".PROBE".into()),
+    ]);
     let resolved = resolve_program(
         "native-probe",
         &environment,
         &std::env::current_dir().unwrap(),
     );
     assert_eq!(
-        std::fs::canonicalize(resolved).unwrap(),
+        std::fs::canonicalize(resolved.unwrap()).unwrap(),
         std::fs::canonicalize(executable).unwrap()
     );
 
@@ -129,14 +143,12 @@ fn windows_program_resolution_uses_constructed_path() {
         OsString::from("PATH"),
         empty.path().as_os_str().to_os_string(),
     )]);
-    assert_eq!(
-        resolve_program(
-            "native-probe",
-            &environment,
-            &std::env::current_dir().unwrap()
-        ),
-        OsString::from("native-probe")
-    );
+    assert!(resolve_program(
+        "native-probe",
+        &environment,
+        &std::env::current_dir().unwrap()
+    )
+    .is_err());
 }
 
 #[test]
@@ -162,7 +174,7 @@ fn native_launch_rejects_remote_env_vars_for_local_stdio() {
     }}});
     let path = directory.path().join("native.json");
     std::fs::write(&path, configuration.to_string()).unwrap();
-    let error = Launch::read(NativeServer::Computer, &path).unwrap_err();
+    let error = Launch::discover(NativeServer::Computer, Some(&path)).unwrap_err();
     assert!(error.to_string().contains("requires remote MCP stdio"));
 }
 
@@ -299,7 +311,9 @@ async fn relay_preserves_unknown_fields_in_known_mcp_messages() {
     timeout_read_line(&mut client, &mut line).await;
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), result);
     task.abort();
-    let _ = task.await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -323,6 +337,10 @@ async fn relay_rejects_bad_call_metadata_without_closing_the_session() {
     let mut fixture = JsonTransport::new(fr, fw);
     for meta in [
         json!([]),
+        json!({"callId":null}),
+        json!({"sessionId":0}),
+        json!({"threadId":" "}),
+        json!({"x-codex-turn-metadata":{"session_id":"s","turn_id":"t","thread_id":false}}),
         json!({"x-codex-turn-metadata":{"session_id":"s"}}),
     ] {
         send(
@@ -813,7 +831,7 @@ async fn relay_interrupts_a_backpressured_write_and_retires_the_stream() {
 
 #[tokio::test]
 async fn relay_forwards_opposite_direction_while_one_write_is_backpressured() {
-    let (host_io, client_io) = tokio::io::duplex(64);
+    let (host_io, client_io) = tokio::io::duplex(16384);
     let (native_io, fixture_io) = tokio::io::duplex(32768);
     let (hr, hw) = tokio::io::split(host_io);
     let (nr, nw) = tokio::io::split(native_io);
@@ -831,14 +849,19 @@ async fn relay_forwards_opposite_direction_while_one_write_is_backpressured() {
     let mut client = JsonTransport::new(cr, cw);
     let mut fixture = JsonTransport::new(fr, fw);
 
-    // Native sends a large frame that saturates the 64-byte host duplex buffer.
-    let large_event = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/native-event",
-        "params": {"payload": "x".repeat(4096)}
-    });
+    let approval_request = json!({"id":"approval","method":"elicitation/create"});
+    send(&mut fixture, approval_request.clone()).await;
+    assert_eq!(receive(&mut client).await, approval_request);
+    let large_event = json!({"jsonrpc":"2.0", "id":99,"result":{"content":[{"type":"image", "mimeType":"image/png","data":"A".repeat(MAX_RELAY_OUTBOUND_BYTES)}]}});
     send(&mut fixture, large_event.clone()).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The first bytes have reached the host, but the full image exceeds the queue budget.
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(2), client.reader.reader.fill_buf())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 
     // While host write is backpressured, client -> native frames must still flow immediately.
     let cancel = json!({
@@ -849,14 +872,28 @@ async fn relay_forwards_opposite_direction_while_one_write_is_backpressured() {
     send(&mut client, cancel.clone()).await;
     assert_eq!(receive(&mut fixture).await, cancel);
 
-    // Now drain the large event from client and close cleanly.
+    let approval = json!({"id":"approval","result":{"action":"accept"}});
+    send(&mut client, approval.clone()).await;
+    assert_eq!(receive(&mut fixture).await, approval);
+    // A local error waits for host queue space while the worker exits.
+    send(
+        &mut client,
+        json!({"id":100,"method":"tools/call","params":{}}),
+    )
+    .await;
+    fixture.close().await.unwrap();
     assert_eq!(receive(&mut client).await, large_event);
-    drop(client);
-    tokio::time::timeout(Duration::from_secs(2), task)
+    let error = receive(&mut client).await;
+    assert_eq!(error["id"], 100);
+    assert_eq!(error["error"]["code"], -32602);
+    let disconnected = tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert!(disconnected
+        .to_string()
+        .contains("native service closed connection"));
 }
 
 #[tokio::test]
@@ -932,12 +969,15 @@ async fn noninteractive_client_never_accepts_native_application_approval() {
     );
     worker.initialize("synthetic-cli").await.unwrap();
     let err = worker
-        .tool("js", json!({"code": "await cua.listWindows();"}))
+        .tool("js", json!({"code": "await cua.listWindows();"}), None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("elicitation cancelled"));
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    fixture.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fixture)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -1019,7 +1059,11 @@ async fn relay_filters_late_tools_list_response_after_cancellation() {
         .collect();
     assert_eq!(names, vec!["js"]);
     drop(client);
-    relay_task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1082,39 +1126,52 @@ async fn relay_skips_duplicate_turn_ended_after_explicit_host_turn_ended() {
             .is_none(),
         "EOF must not synthesize a duplicate turn_ended"
     );
-    relay_task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
-async fn cleanup_tolerates_missing_turn_ended_tool() {
-    let (native_bridge, native_server) = tokio::io::duplex(32768);
-    let (nr, nw) = tokio::io::split(native_bridge);
-    let mut native_transport = JsonTransport::new(nr, nw);
-    let (nsr, nsw) = tokio::io::split(native_server);
-    let mut server = JsonTransport::new(nsr, nsw);
-
-    let responder = tokio::spawn(async move {
-        let req = receive(&mut server).await;
-        assert_eq!(req["params"]["name"], "turn_ended");
+async fn cleanup_stops_after_missing_hook_and_retains_prior_failure() {
+    for prior_failure in [false, true] {
+        let (mut client, mut server, task) = test_relay(32768);
+        if prior_failure {
+            open_turn(&mut client, &mut server, "s", "failed").await;
+        }
+        open_turn(&mut client, &mut server, "s", "first").await;
+        open_turn(&mut client, &mut server, "s", "second").await;
+        drop(client);
+        if prior_failure {
+            let hook = receive(&mut server).await;
+            send(
+                &mut server,
+                json!({"id":hook["id"],"result":{"isError":true}}),
+            )
+            .await;
+        }
+        let hook = receive(&mut server).await;
+        assert_eq!(hook["params"]["name"], "turn_ended");
         send(
             &mut server,
-            json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32601,"message":"unknown tool turn_ended"}}),
+            json!({"id":hook["id"],"error":{"code":-32601,"message":"unknown tool turn_ended"}}),
         )
         .await;
-    });
-
-    let meta = json!({"x-codex-turn-metadata":{"session_id":"s1","turn_id":"t1"}});
-    cleanup_session(
-        &mut native_transport,
-        false,
-        Vec::new(),
-        Some(meta),
-        &ToolPolicy::default(),
-        "Stop",
-    )
-    .await
-    .unwrap();
-    responder.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), server.receive())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "unexpected additional hook"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_err(), prior_failure);
+    }
 }
 
 #[tokio::test]
@@ -1144,7 +1201,7 @@ async fn relay_confirms_turn_end_only_on_success_and_for_the_same_execution() {
         let mut client = JsonTransport::new(cr, cw);
         let (sr, sw) = tokio::io::split(native_server);
         let mut server = JsonTransport::new(sr, sw);
-        send(&mut client, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"js","arguments":{"code":"1"}}})).await;
+        send(&mut client, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"js","_meta":{"callId":"same"},"arguments":{"code":"1"}}})).await;
         let first = receive(&mut server).await;
         send(
             &mut server,
@@ -1157,7 +1214,7 @@ async fn relay_confirms_turn_end_only_on_success_and_for_the_same_execution() {
         receive(&mut server).await;
         let execution = if new_execution {
             // A later js in the same turn must survive an older hook's ack.
-            send(&mut client, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"js","arguments":{"code":"2"}}})).await;
+            send(&mut client, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"js","_meta":{"callId":"same"},"arguments":{"code":"2"}}})).await;
             let later = receive(&mut server).await;
             assert_eq!(later["params"]["_meta"]["x-codex-turn-metadata"], context);
             send(
@@ -1421,7 +1478,564 @@ async fn relay_rejects_requests_beyond_the_active_request_limit() {
         .contains("active request limit"));
 
     relay_task.abort();
-    let _ = relay_task.await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .unwrap();
     drain.abort();
-    let _ = drain.await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn direct_computer_config_accepts_bom_and_reports_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("direct.json");
+    let config = json!({"mcpServers":{"cua_repl":{"command":std::env::current_exe().unwrap(),"env":{"NODE_REPL_JS_BANNER":"await import(\"@oai/cua/tinyskyAlt\");\r\n"}}}});
+    for prefix in ["", "\u{feff}"] {
+        std::fs::write(&path, format!("{prefix}{config}")).unwrap();
+        let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
+        assert_eq!(
+            launch.summary()["config_source"],
+            json!({"kind":"explicit_config","path":path})
+        );
+    }
+}
+
+#[test]
+fn file_url_preserves_platform_paths() {
+    #[cfg(unix)]
+    assert_eq!(path_to_file_url(Path::new(r"/a\b")), "file:///a%5Cb");
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\UNC\server\share\a b")),
+            "file://server/share/a%20b"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\C:\a b")),
+            "file:///C:/a%20b"
+        );
+    }
+}
+
+type TestTransport = JsonTransport<
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+>;
+fn test_relay(
+    capacity: usize,
+) -> (
+    TestTransport,
+    TestTransport,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    test_relay_with_capacities(32768, capacity)
+}
+
+fn test_relay_with_capacities(
+    host_capacity: usize,
+    native_capacity: usize,
+) -> (
+    TestTransport,
+    TestTransport,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    fn pair(capacity: usize) -> (TestTransport, TestTransport) {
+        let (a, b) = tokio::io::duplex(capacity);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        (JsonTransport::new(ar, aw), JsonTransport::new(br, bw))
+    }
+    let (client, mut host) = pair(host_capacity);
+    let (server, mut native) = pair(native_capacity);
+    let task = tokio::spawn(async move {
+        relay(
+            &mut host,
+            &mut native,
+            std::future::pending(),
+            &ToolPolicy::default(),
+        )
+        .await
+    });
+    (client, server, task)
+}
+
+async fn open_turn(
+    client: &mut TestTransport,
+    server: &mut TestTransport,
+    session: &str,
+    turn: &str,
+) {
+    send(client, json!({"method":"tools/call","id":1,"params":{"name":"js","_meta":{"x-codex-turn-metadata":{"session_id":session,"turn_id":turn}}}})).await;
+    assert_eq!(receive(server).await["params"]["name"], "js");
+    send(server, json!({"id":1,"result":{}})).await;
+    assert_eq!(receive(client).await["id"], 1);
+}
+
+#[tokio::test]
+async fn host_eof_drains_partial_native_write_before_turn_cleanup() {
+    let (mut client, mut server, task) = test_relay(128);
+    open_turn(&mut client, &mut server, "s", "a").await;
+    let frame = json!({"method":"notifications/message","params":{"data":"x".repeat(16384)}});
+    send(&mut client, frame.clone()).await;
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(2), server.reader.reader.fill_buf())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    client.close().await.unwrap();
+    assert_eq!(receive(&mut server).await, frame);
+    let hook = receive(&mut server).await;
+    assert_eq!(hook["params"]["name"], "turn_ended");
+    assert_eq!(
+        hook["params"]["arguments"],
+        json!({"session_id":"s","turn_id":"a","hook_event_name":"Stop"})
+    );
+    send(&mut server, json!({"id":hook["id"],"result":{}})).await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn host_eof_stops_forwarding_worker_notifications_during_drain() {
+    let (mut client, mut server, task) = test_relay_with_capacities(128, 1024);
+    send(
+        &mut client,
+        json!({"id":1,"method":"tools/call","params":{"name":"js"}}),
+    )
+    .await;
+    assert_eq!(receive(&mut server).await["id"], 1);
+    let frame = json!({"method":"notifications/message","params":{"data":"x".repeat(8192)}});
+    send(&mut client, frame.clone()).await;
+    client.close().await.unwrap();
+    // Hold the outbound frame in the worker pipe while EOF becomes readable.
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(2), server.reader.reader.fill_buf())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let mut reader = server.reader;
+    let mut writer = JsonTransport::new(tokio::io::empty(), server.writer.writer);
+    let cleanup = async {
+        assert_eq!(reader.receive().await.unwrap().unwrap(), frame);
+        let cancel = reader.receive().await.unwrap().unwrap();
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], 1);
+        let hook = reader.receive().await.unwrap().unwrap();
+        assert_eq!(hook["params"]["name"], "turn_ended");
+        hook["id"].clone()
+    };
+    let (ack, mut hook_id) = tokio::sync::oneshot::channel();
+    let worker = async {
+        loop {
+            send(
+                &mut writer,
+                json!({"method":"notifications/message","params":{"data":"n".repeat(512)}}),
+            )
+            .await;
+            if let Ok(id) = hook_id.try_recv() {
+                send(&mut writer, json!({"id":id,"result":{}})).await;
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(worker, async {
+            ack.send(cleanup.await).unwrap();
+        });
+        assert!(task
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_eof_drains_notifications_and_final_response() {
+    let (mut client, mut server, task) = test_relay_with_capacities(128, 2048);
+    send(&mut client, json!({"method":"tools/call","id":2})).await;
+    send(&mut client, json!({"id":1,"method":"ping"})).await;
+    assert_eq!(receive(&mut server).await["id"], 1);
+    let mut frames: Vec<_> = (0..80).map(|i| json!({"method":"notifications/message","params":{"index":i,"data":"x".repeat(1024)}})).collect();
+    frames.push(json!({"id":1,"result":{}}));
+    for frame in &frames {
+        send(&mut server, frame.clone()).await;
+    }
+    server.close().await.unwrap();
+    // Let the relay observe worker EOF while its host pipe is full.
+    tokio::task::yield_now().await;
+    let local = receive(&mut client).await;
+    assert_eq!(local["id"], 2);
+    assert_eq!(local["error"]["code"], -32602);
+    for frame in frames {
+        assert_eq!(receive(&mut client).await, frame);
+    }
+    let error = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("native service closed connection"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), client.receive())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn partial_turn_end_uses_one_matching_context_and_rejects_ambiguity() {
+    let (mut client, mut server, task) = test_relay(32768);
+    for (session, turn) in [("s", "a"), ("s", "b"), ("other", "b")] {
+        open_turn(&mut client, &mut server, session, turn).await;
+    }
+    for args in [json!({"turn_id":"b"}), json!({"session_id":"s"})] {
+        send(
+            &mut client,
+            json!({"method":"tools/call","id":2,"params":{"name":"turn_ended","arguments":args}}),
+        )
+        .await;
+        assert_eq!(receive(&mut client).await["error"]["code"], -32602);
+    }
+    for (args, turn) in [
+        (json!({"turn_id":"a"}), "a"),
+        (json!({"session_id":"s"}), "b"),
+    ] {
+        send(
+            &mut client,
+            json!({"method":"tools/call","id":3,"params":{"name":"turn_ended","arguments":args}}),
+        )
+        .await;
+        let call = receive(&mut server).await;
+        let expected = json!({"session_id":"s","turn_id":turn});
+        assert_eq!(call["params"]["_meta"]["x-codex-turn-metadata"], expected);
+        for key in ["session_id", "turn_id"] {
+            assert_eq!(call["params"]["arguments"][key], expected[key]);
+        }
+        send(&mut server, json!({"id":3,"result":{}})).await;
+        receive(&mut client).await;
+    }
+    send(&mut client, json!({"method":"tools/call","id":4,"params":{"name":"turn_ended","arguments":{"turn_id":"unknown"}}})).await;
+    let call = receive(&mut server).await;
+    let context = &call["params"]["_meta"]["x-codex-turn-metadata"];
+    assert_eq!(context["turn_id"], "unknown");
+    assert_eq!(
+        context["session_id"],
+        call["params"]["arguments"]["session_id"]
+    );
+    assert_ne!(context["session_id"], "other");
+    send(&mut server, json!({"id":4,"result":{}})).await;
+    receive(&mut client).await;
+    drop(client);
+    let remaining = receive(&mut server).await;
+    assert_eq!(remaining["params"]["arguments"]["session_id"], "other");
+    send(&mut server, json!({"id":remaining["id"],"result":{}})).await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_rejects_null_result_and_still_ends_remaining_turn() {
+    let (mut client, mut server, task) = test_relay(32768);
+    for turn in ["a", "b"] {
+        open_turn(&mut client, &mut server, "s", turn).await;
+    }
+    drop(client);
+    for (turn, result) in [("a", Value::Null), ("b", json!({}))] {
+        let hook = receive(&mut server).await;
+        assert_eq!(hook["params"]["arguments"]["turn_id"], turn);
+        send(&mut server, json!({"id":hook["id"],"result":result})).await;
+    }
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("cleanup rejected"));
+}
+
+#[tokio::test]
+async fn relay_closes_all_explicit_turns() {
+    let (mut client, mut server, task) = test_relay(32768);
+    for t in ["a", "b"] {
+        open_turn(&mut client, &mut server, "s", t).await;
+    }
+    drop(client);
+    let mut turns = BTreeSet::new();
+    for _ in 0..2 {
+        let hook = receive(&mut server).await;
+        turns.insert(
+            hook["params"]["arguments"]["turn_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        send(&mut server, json!({"id":hook["id"],"result":{}})).await;
+    }
+    assert_eq!(turns, BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn relay_does_not_cancel_initialize() {
+    let (mut client, mut server, task) = test_relay(32768);
+    send(&mut client, json!({"id":1,"method":"initialize"})).await;
+    receive(&mut server).await;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(server.receive().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn relay_rejects_batches_and_keeps_host_session() {
+    let (mut client, mut server, task) = test_relay(32768);
+    send(&mut client, json!([{"id":1,"method":"tools/call"}])).await;
+    assert_eq!(receive(&mut client).await["error"]["code"], -32600);
+    send(&mut client, json!({"id":2,"method":"ping"})).await;
+    assert_eq!(receive(&mut server).await["id"], 2);
+    send(&mut server, json!([])).await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn reader_skips_whitespace_through_eof() {
+    let mut tr = JsonTransport::new(&b" \r\n\t\n{\"id\":1}\n  "[..], tokio::io::sink());
+    assert_eq!(receive(&mut tr).await, json!({"id":1}));
+    assert!(tr.receive().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn host_error_during_partial_native_write_never_appends_cleanup() {
+    use tokio::io::AsyncReadExt;
+    let (mut client, server, task) = test_relay(8);
+    let mut reader = server.reader.reader;
+    send(
+        &mut client,
+        json!({"id":1,"method":"ping","data":"x".repeat(1000)}),
+    )
+    .await;
+    let mut prefix = [0; 1];
+    tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+    client.writer.writer.write_all(b"bad\n").await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("incomplete"));
+    let mut tail = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !tail.contains(&b'\n'),
+        "cleanup appended to truncated frame"
+    );
+}
+
+#[test]
+fn cleanup_errors_must_identify_missing_hook() {
+    for (code, message) in [
+        (-32601, "internal callback failed"),
+        (-32603, "method not found"),
+        (-32603, "unknown tool foo"),
+        (-32601, "turn_ended: dependency not found"),
+        (-32603, "turn_ended failed: unknown tool helper"),
+    ] {
+        assert!(!is_missing_cleanup_tool(
+            &json!({"code":code,"message":message})
+        ));
+    }
+}
+
+#[tokio::test]
+async fn opposite_direction_ids_do_not_complete_catalog() {
+    let (mut client, mut server, task) = test_relay(32768);
+    send(&mut client, json!({"method":"tools/list","id":1})).await;
+    receive(&mut server).await;
+    send(&mut server, json!({"method":"elicitation/create","id":1})).await;
+    receive(&mut client).await;
+    send(&mut client, json!({"result":{"action":"accept"},"id":1})).await;
+    assert_eq!(receive(&mut server).await["result"]["action"], "accept");
+    send(&mut client, json!({"method":"ping","id":1})).await;
+    assert_eq!(receive(&mut client).await["error"]["code"], -32600);
+    send(&mut server, json!({"result":{"tools":[]},"id":1})).await;
+    receive(&mut client).await;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_catalog_keeps_its_id_until_response() {
+    let (mut client, mut server, task) = test_relay(32768);
+    send(&mut client, json!({"method":"tools/list","id":1})).await;
+    receive(&mut server).await;
+    send(
+        &mut client,
+        json!({"method":"notifications/cancelled","params":{"requestId":1}}),
+    )
+    .await;
+    receive(&mut server).await;
+    send(&mut client, json!({"method":"ping","id":1})).await;
+    assert_eq!(receive(&mut client).await["error"]["code"], -32600);
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(server.receive().await.unwrap().is_none());
+}
+
+#[test]
+fn environment_keys_follow_platform_case_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed-case.json");
+    let exe = std::env::current_exe().unwrap();
+    let config = |repl: &Path| {
+        json!({"mcpServers":{
+            "cua_repl":{"command":exe,"env":{"cua_repl_node_repl_path":repl}},
+            "node_repl":{"command":exe,"env":{"browser_use_access_executor_id":"fixture"}, "env_vars":["PaTh"]}
+        }})
+    };
+    std::fs::write(&path, config(&exe).to_string()).unwrap();
+    Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
+    let browser = Launch::discover(NativeServer::Browser, Some(&path)).unwrap();
+    assert_eq!(
+        browser.summary()["browser_access_env"]["executor_id"],
+        cfg!(windows)
+    );
+    #[cfg(windows)]
+    {
+        let env = browser.environment().unwrap();
+        assert_eq!(
+            env.keys()
+                .filter(|key| key.eq_ignore_ascii_case("PATH"))
+                .count(),
+            1
+        );
+    }
+    std::fs::write(&path, config(Path::new("relative.exe")).to_string()).unwrap();
+    assert_eq!(
+        Launch::discover(NativeServer::Computer, Some(&path)).is_err(),
+        cfg!(windows)
+    );
+}
+
+#[test]
+fn open_turn_limit_preserves_existing_executions_and_releases_capacity() {
+    let mut tracker = TurnTracker::new();
+    let js =
+        |n| json!({"_meta":{"x-codex-turn-metadata":{"session_id":"s","turn_id":format!("t{n}")}}});
+    for n in 0..64 {
+        tracker.prepare_call_meta(&mut js(n), "js").unwrap();
+    }
+    assert!(tracker.prepare_call_meta(&mut js(64), "js").is_err());
+    let mut end = json!({"arguments":{"session_id":"s","turn_id":"t0"}});
+    let ending = tracker
+        .prepare_call_meta(&mut end, "turn_ended")
+        .unwrap()
+        .unwrap();
+    assert_eq!(end["_meta"]["x-codex-turn-metadata"]["turn_id"], "t0");
+    tracker.confirm(&ending, &json!({}));
+    tracker.prepare_call_meta(&mut js(64), "js").unwrap();
+    assert_eq!(tracker.cleanup_contexts().count(), 64);
+}
+
+#[tokio::test]
+async fn cancelled_catalogs_count_toward_the_pending_limit() {
+    let (mut client, mut server, task) = test_relay(32768);
+    for id in 0..MAX_ACTIVE_REQUESTS {
+        send(&mut client, json!({"method":"tools/list","id":id})).await;
+        assert_eq!(receive(&mut server).await["id"], id);
+        send(
+            &mut client,
+            json!({"method":"notifications/cancelled","params":{"requestId":id}}),
+        )
+        .await;
+        assert_eq!(receive(&mut server).await["params"]["requestId"], id);
+    }
+    send(&mut client, json!({"method":"tools/list","id":"overflow"})).await;
+    assert_eq!(receive(&mut client).await["error"]["code"], -32603);
+    send(&mut server, json!({"id":0,"result":{"tools":[]}})).await;
+    receive(&mut client).await;
+    send(&mut client, json!({"method":"ping","id":0})).await;
+    assert_eq!(receive(&mut server).await["method"], "ping");
+    drop(client);
+    assert_eq!(receive(&mut server).await["params"]["requestId"], 0);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(server.receive().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn unanswered_cancelled_hook_only_suppresses_its_own_turn() {
+    let (mut client, mut server, task) = test_relay(32768);
+    for id in ["a", "b"] {
+        send(&mut client,json!({"id":id,"method":"tools/call","params":{"name":"js","_meta":{"x-codex-turn-metadata":{"session_id":"s","turn_id":id}}}})).await;
+        receive(&mut server).await;
+        send(&mut server, json!({"id":id,"result":{}})).await;
+        receive(&mut client).await;
+    }
+    send(&mut client,json!({"id":"end","method":"tools/call","params":{"name":"turn_ended","arguments":{"session_id":"s","turn_id":"a"}}})).await;
+    receive(&mut server).await;
+    send(
+        &mut client,
+        json!({"method":"notifications/cancelled","params":{"requestId":"end"}}),
+    )
+    .await;
+    receive(&mut server).await;
+    drop(client);
+    let cleanup = receive(&mut server).await;
+    assert_eq!(cleanup["params"]["arguments"]["turn_id"], "b");
+    send(&mut server, json!({"id":cleanup["id"],"result":{}})).await;
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("turn_ended outcome unknown and not replayed"));
+    assert!(server.receive().await.unwrap().is_none());
 }
