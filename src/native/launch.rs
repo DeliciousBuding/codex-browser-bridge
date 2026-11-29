@@ -74,7 +74,7 @@ const NON_INHERITABLE_ENV_VARS: &[&str] = &[
     "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum NativeEnvVar {
     Name(String),
@@ -156,9 +156,8 @@ enum ConfigSource {
     BundledPluginCache { path: PathBuf, version: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Launch {
-    #[serde(skip)]
     pub(super) server: NativeServer,
     config_source: ConfigSource,
     pub command: String,
@@ -184,38 +183,15 @@ impl Launch {
                 ConfigSource::ExplicitConfig { path: path.into() },
             );
         }
-        let home = codex_home_dir();
+        let home = codex_home_dir()?;
         // Explicit native MCP tables own runtime paths/display context. Cache
         // templates can be stale or lack the host's current X11 environment.
         let native_config = home.join("config.toml");
         if native_config.is_file() {
             let text = std::fs::read_to_string(&native_config)
                 .context("read Codex native configuration")?;
-            let document: toml::Value = toml::from_str(&text).map_err(|err: toml::de::Error| {
-                let line = err.span().map(|span| {
-                    text.as_bytes()[..span.start.min(text.len())]
-                        .iter()
-                        .filter(|b| **b == b'\n')
-                        .count()
-                        + 1
-                });
-                anyhow::anyhow!(
-                    "invalid Codex configuration TOML{}",
-                    line.map(|line| format!(" at line {line}"))
-                        .unwrap_or_default()
-                )
-            })?;
-            if let Some(row) = document
-                .get("mcp_servers")
-                .and_then(|v| v.get(server.name()))
-            {
-                return Self::from_row(
-                    server,
-                    serde_json::to_value(row)?,
-                    ConfigSource::CodexConfigToml {
-                        path: native_config,
-                    },
-                );
+            if let Some(launch) = Self::from_toml(server, &text, native_config)? {
+                return Ok(launch);
             }
         }
         if matches!(server, NativeServer::Browser) {
@@ -232,6 +208,41 @@ impl Launch {
         bail!("installed native cua_repl launch configuration unavailable; start the native app or pass --native-config <MCP JSON>");
     }
 
+    pub(super) fn from_toml(
+        server: NativeServer,
+        text: &str,
+        path: PathBuf,
+    ) -> Result<Option<Self>> {
+        let document: toml::Value = toml::from_str(text).map_err(|err: toml::de::Error| {
+            let line = err.span().map(|span| {
+                text.as_bytes()[..span.start.min(text.len())]
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count()
+                    + 1
+            });
+            anyhow::anyhow!(
+                "invalid Codex configuration TOML{}",
+                line.map(|n| format!(" at line {n}")).unwrap_or_default()
+            )
+        })?;
+        let Some(row) = document
+            .get("mcp_servers")
+            .and_then(|v| v.get(server.name()))
+        else {
+            return Ok(None);
+        };
+        // TOML supports nonfinite floats. Preserve them for timeout validation, and
+        // keep serde's source values out of diagnostics for ill-typed config rows.
+        let row = row.clone().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid native {} launch row in Codex configuration TOML",
+                server.name()
+            )
+        })?;
+        Self::from_row(server, row, ConfigSource::CodexConfigToml { path }).map(Some)
+    }
+
     fn read(server: NativeServer, path: &Path, source: ConfigSource) -> Result<Self> {
         let text = std::fs::read_to_string(path).context("read native MCP configuration")?;
         let document: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
@@ -244,11 +255,10 @@ impl Launch {
                     server.name()
                 )
             })?;
-        Self::from_row(server, row.clone(), source)
+        Self::from_row(server, serde_json::from_value(row.clone())?, source)
     }
 
-    fn from_row(server: NativeServer, row: Value, config_source: ConfigSource) -> Result<Self> {
-        let row: LaunchRow = serde_json::from_value(row)?;
+    fn from_row(server: NativeServer, row: LaunchRow, config_source: ConfigSource) -> Result<Self> {
         let launch = Self {
             server,
             config_source,
@@ -274,6 +284,9 @@ impl Launch {
                 self.server.name()
             );
         }
+        if self.command.trim().is_empty() {
+            bail!("native command must be nonempty");
+        }
         let command = Path::new(&self.command);
         if command.is_absolute() && !command.is_file() {
             bail!("native command must identify an installed executable");
@@ -287,25 +300,22 @@ impl Launch {
                 }
             }
         }
-        if let Some(value) = self.startup_timeout_sec {
-            if !value.is_finite() || value < 0.0 {
-                bail!("native startup_timeout_sec must be finite and nonnegative");
-            }
-        }
-        if let Some(value) = self.tool_timeout_sec {
-            if !value.is_finite() || value < 0.0 {
-                bail!("native tool_timeout_sec must be finite and nonnegative");
-            }
-        }
-        let _ = self.startup_timeout()?;
-        let _ = self.tool_timeout()?;
+        self.startup_timeout()?;
+        self.tool_timeout()?;
         Ok(self)
     }
 
     pub(super) fn environment(&self) -> Result<BTreeMap<OsString, OsString>> {
+        self.environment_from(|name| std::env::var_os(name))
+    }
+
+    pub(super) fn environment_from(
+        &self,
+        host_env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<BTreeMap<OsString, OsString>> {
         let mut environment = CORE_ENV_VARS
             .iter()
-            .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
+            .filter_map(|name| host_env(name).map(|value| (OsString::from(name), value)))
             .collect::<BTreeMap<_, _>>();
 
         for env_var in &self.env_vars {
@@ -319,26 +329,37 @@ impl Launch {
                     bail!("unsupported env_vars source '{source}'; expected 'local' or 'remote'")
                 }
             }
-            if is_non_inheritable_env_var(env_var.name()) {
+            if is_non_inheritable_env_var(env_var.name()) || is_ca_env_var(env_var.name()) {
                 continue;
             }
-            if let Some(value) = std::env::var_os(env_var.name()) {
+            if let Some(value) = host_env(env_var.name()) {
                 insert_env(&mut environment, env_var.name(), value);
             }
         }
 
         for name in CUSTOM_CA_ENV_VARS {
-            let Some(value) = std::env::var_os(name) else {
+            let Some(value) = host_env(name).filter(|value| nonblank(value)) else {
                 continue;
             };
-            if value.is_empty() {
-                continue;
-            }
-            let value = std::path::absolute(PathBuf::from(value))?.into_os_string();
             insert_env(&mut environment, name, value);
         }
         for (name, value) in &self.env {
             insert_env(&mut environment, name, value.into());
+        }
+        for (key, value) in &mut environment {
+            let Some(name) = key.to_str().filter(|name| is_ca_env_var(name)) else {
+                continue;
+            };
+            if !value.is_empty() {
+                // insert_env retains the winning key's spelling on Windows.
+                let base = if self.env.contains_key(name) {
+                    self.cwd.as_deref()
+                } else {
+                    None
+                };
+                *value = std::path::absolute(base.unwrap_or(Path::new("")).join(&*value))?
+                    .into_os_string();
+            }
         }
         environment.retain(|name, _| {
             name.to_str()
@@ -349,8 +370,9 @@ impl Launch {
 
     pub(super) fn startup_timeout(&self) -> Result<Duration> {
         match (self.startup_timeout_sec, self.startup_timeout_ms) {
-            (Some(seconds), _) => Duration::try_from_secs_f64(seconds)
-                .context("native startup_timeout_sec is invalid"),
+            (Some(seconds), _) => Duration::try_from_secs_f64(seconds).context(
+                "native startup_timeout_sec must be finite and nonnegative and fit in Duration",
+            ),
             (None, Some(millis)) => Ok(Duration::from_millis(millis)),
             (None, None) => Ok(DEFAULT_START_TIMEOUT),
         }
@@ -359,7 +381,9 @@ impl Launch {
     pub(super) fn tool_timeout(&self) -> Result<Duration> {
         self.tool_timeout_sec
             .map(|seconds| {
-                Duration::try_from_secs_f64(seconds).context("native tool_timeout_sec is invalid")
+                Duration::try_from_secs_f64(seconds).context(
+                    "native tool_timeout_sec must be finite and nonnegative and fit in Duration",
+                )
             })
             .transpose()
             .map(|timeout| timeout.unwrap_or(DEFAULT_TOOL_TIMEOUT))
@@ -391,14 +415,18 @@ impl Launch {
             .envs(&environment)
             .current_dir(&cwd)
             .stderr(Stdio::inherit());
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         let mut command = process_wrap::tokio::CommandWrap::from(command);
         #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
+        command
+            .wrap(process_wrap::tokio::CreationFlags(
+                windows::Win32::System::Threading::CREATE_NO_WINDOW,
+            ))
+            .wrap(process_wrap::tokio::JobObject)
+            .wrap(process_wrap::tokio::KillOnDrop);
         #[cfg(unix)]
+        // OwnedProcess drops the whole group while it still owns the leader.
+        // A second Tokio kill-on-drop guard could signal an already reaped PID.
         command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        command.wrap(process_wrap::tokio::KillOnDrop);
         Ok(command)
     }
 
@@ -435,17 +463,21 @@ impl Launch {
     }
 }
 
-fn codex_home_dir() -> PathBuf {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(
-                std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .unwrap_or_default(),
-            )
-            .join(".codex")
-        })
+fn nonblank(value: &OsStr) -> bool {
+    value.to_str().is_none_or(|s| !s.trim().is_empty())
+}
+
+fn codex_home_dir() -> Result<PathBuf> {
+    let var = |key| std::env::var_os(key).filter(|v| nonblank(v));
+    if let Some(home) = var("CODEX_HOME") {
+        return Ok(std::path::absolute(home)?);
+    }
+    #[cfg(windows)]
+    let home = var("USERPROFILE").or_else(|| var("HOME"));
+    #[cfg(not(windows))]
+    let home = var("HOME");
+    let home = home.context("cannot locate Codex home; set CODEX_HOME or pass --native-config")?;
+    Ok(std::path::absolute(PathBuf::from(home).join(".codex"))?)
 }
 
 pub(super) fn path_to_file_url(path: &Path) -> String {
@@ -459,11 +491,26 @@ pub(super) fn path_to_file_url(path: &Path) -> String {
     let mut encoded = String::with_capacity(raw.len() + 16);
     for ch in raw.chars() {
         match ch {
-            '\\' => encoded.push_str("%5C"),
-            ' ' => encoded.push_str("%20"),
-            '#' => encoded.push_str("%23"),
-            '?' => encoded.push_str("%3F"),
-            '%' => encoded.push_str("%25"),
+            '\\'
+            | ' '
+            | '#'
+            | '?'
+            | '%'
+            | '"'
+            | '<'
+            | '>'
+            | '['
+            | ']'
+            | '^'
+            | '`'
+            | '{'
+            | '|'
+            | '}'
+            | '\x00'..='\x1f'
+            | '\x7f' => {
+                use std::fmt::Write;
+                write!(encoded, "%{:02X}", ch as u8).expect("writing to a String");
+            }
             _ => encoded.push(ch),
         }
     }
@@ -484,7 +531,9 @@ pub(super) fn path_to_file_url(path: &Path) -> String {
 fn discover_browser_client() -> (Option<PathBuf>, BTreeMap<String, String>) {
     let mut plugins = BTreeMap::new();
     let mut selected: Option<PathBuf> = None;
-    let home = codex_home_dir();
+    let Ok(home) = codex_home_dir() else {
+        return (None, plugins);
+    };
     let base = home.join("plugins").join("cache").join("openai-bundled");
     for plugin in ["browser", "chrome"] {
         let dir = base.join(plugin);
@@ -500,6 +549,16 @@ fn discover_browser_client() -> (Option<PathBuf>, BTreeMap<String, String>) {
     (selected, plugins)
 }
 
+pub(super) fn plugin_version_key(version: &str) -> (bool, Vec<u64>) {
+    (
+        version != "latest",
+        version
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse().ok())
+            .collect(),
+    )
+}
+
 fn newest_plugin_file(dir: &Path, relative: &Path) -> Option<(String, PathBuf)> {
     std::fs::read_dir(dir)
         .ok()?
@@ -511,14 +570,9 @@ fn newest_plugin_file(dir: &Path, relative: &Path) -> Option<(String, PathBuf)> 
             if !metadata.is_file() {
                 return None;
             }
-            let segments: Vec<u64> = version
-                .split(|c: char| !c.is_ascii_digit())
-                .filter_map(|part| part.parse().ok())
-                .collect();
             Some((
                 (
-                    version != "latest",
-                    segments,
+                    plugin_version_key(&version),
                     metadata.modified().ok(),
                     version,
                 ),
@@ -526,7 +580,7 @@ fn newest_plugin_file(dir: &Path, relative: &Path) -> Option<(String, PathBuf)> 
             ))
         })
         .max()
-        .map(|((_, _, _, version), path)| (version, path))
+        .map(|((_, _, version), path)| (version, path))
 }
 
 fn env_key_matches(key: &OsStr, name: &str) -> bool {
@@ -580,6 +634,12 @@ fn is_non_inheritable_env_var(name: &str) -> bool {
         .any(|restricted| env_key_matches(OsStr::new(name), restricted))
 }
 
+fn is_ca_env_var(name: &str) -> bool {
+    CUSTOM_CA_ENV_VARS
+        .iter()
+        .any(|ca| env_key_matches(OsStr::new(name), ca))
+}
+
 #[cfg(unix)]
 pub(super) fn resolve_program(
     program: &str,
@@ -611,21 +671,21 @@ pub(super) fn resolve_program(
         .map(|value| value.to_string_lossy())
         .unwrap_or(".COM;.EXE;.BAT;.CMD".into());
     for directory in directories {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = cwd.join(directory).join(path);
-        if path.extension().is_some() {
-            if candidate.is_file() {
-                return Ok(candidate.into());
-            }
-        } else {
-            for extension in extensions
-                .split(';')
-                .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\']))
-            {
-                let mut file = candidate.clone().into_os_string();
-                file.push(extension);
-                if Path::new(&file).is_file() {
-                    return Ok(file);
-                }
+        if path.extension().is_some() && candidate.is_file() {
+            return Ok(candidate.into());
+        }
+        for extension in extensions
+            .split(';')
+            .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\']))
+        {
+            let mut file = candidate.clone().into_os_string();
+            file.push(extension);
+            if Path::new(&file).is_file() {
+                return Ok(file);
             }
         }
     }

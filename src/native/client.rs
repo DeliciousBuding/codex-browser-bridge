@@ -363,10 +363,15 @@ pub async fn run_cli(
                     if line.len() > MAX_CLI_LINE_BYTES {
                         bail!("native batch line {line_number} exceeds 1 MiB");
                     }
+                    let line = if line_number == 1 {
+                        line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)
+                    } else {
+                        &line
+                    };
                     if line.iter().all(u8::is_ascii_whitespace) {
                         continue;
                     }
-                    let call: Value = serde_json::from_slice(&line)
+                    let call: Value = serde_json::from_slice(line)
                         .with_context(|| format!("invalid batch JSON at line {line_number}"))?;
                     let name = call
                         .get("name")
@@ -392,11 +397,10 @@ pub async fn run_cli(
     };
     let (result, event) = tokio::select! {
         result = run => {
-            let event = match &result {
-                Ok(()) => "Stop",
-                Err(error) if error.is::<NativeToolFailed>() || error.is::<NativeRpcError>() => "Stop",
-                Err(_) => "Interrupt",
-            };
+            let interrupted = worker.active_request.is_some() || result.as_ref().is_err_and(|error| {
+                error.is::<tokio::time::error::Elapsed>() || error.is::<IncompleteOutput>()
+            });
+            let event = if interrupted { "Interrupt" } else { "Stop" };
             (result, event)
         },
         _ = shutdown_signal() => (
@@ -460,18 +464,15 @@ pub(super) fn save_images(value: &Value, directory: &Path) -> Result<Vec<Value>>
     result
 }
 
-/// A native tool completed and reported `isError: true`; the session ended
-/// normally, so cleanup runs as `Stop` instead of `Interrupt`.
+/// The caller lost its result transport or received a malformed outcome.
 #[derive(Debug)]
-struct NativeToolFailed;
+struct IncompleteOutput;
 
-impl std::fmt::Display for NativeToolFailed {
+impl std::fmt::Display for IncompleteOutput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("native tool failed")
+        formatter.write_str("native result delivery failed")
     }
 }
-
-impl std::error::Error for NativeToolFailed {}
 
 /// Retain the full native JSON-RPC response for machine-readable CLI errors.
 #[derive(Debug)]
@@ -486,7 +487,7 @@ impl std::fmt::Display for NativeRpcError {
 impl std::error::Error for NativeRpcError {}
 
 fn write_cli_json(value: &Value) -> Result<()> {
-    writeln!(std::io::stdout().lock(), "{value}")?;
+    writeln!(std::io::stdout().lock(), "{value}").context(IncompleteOutput)?;
     Ok(())
 }
 
@@ -540,7 +541,10 @@ fn print_tool_result(
     write_cli_json(&value)?;
     match value.get("isError") {
         None | Some(Value::Bool(false)) => Ok(()),
-        Some(Value::Bool(true)) => Err(NativeToolFailed.into()),
-        _ => bail!("native tool result isError must be a boolean"),
+        Some(Value::Bool(true)) => bail!("native tool failed"),
+        _ => Err(
+            anyhow::anyhow!("native tool result isError must be a boolean")
+                .context(IncompleteOutput),
+        ),
     }
 }

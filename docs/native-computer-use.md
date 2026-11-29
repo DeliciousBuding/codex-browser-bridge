@@ -20,7 +20,8 @@ Separate workers on one desktop still share physical input and focus.
 Start the native Codex runtime and any required browser extension on the
 machine that owns the browser or desktop session. Discovery reads the selected
 `[mcp_servers.node_repl]` or `[mcp_servers.cua_repl]` row from
-`~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). Computer Use can also
+`~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). When no home directory
+is configured, pass the launch file with `--native-config`. Computer Use can also
 discover the generated `.mcp.json` under
 `plugins/cache/openai-bundled/unified-computer-use`. The Browser entry requires
 an actual `node_repl` row and does not infer a launch command from the plugin
@@ -49,7 +50,8 @@ Local stdio launch follows Codex CLI's environment policy:
 
 - Inherits the platform core environment variables, explicitly listed `env_vars`
   (`local` or default), literal `env` overrides, and custom CA certificate variables
-  (resolved to absolute paths).
+  (resolved to absolute paths). Relative CA paths in `env` use the worker's
+  working directory. Inherited CA paths use the bridge's working directory.
 - Strips ambient variables outside that set as well as Codex's non-inheritable
   internal auth tokens.
 - On Windows, resolves bare commands (such as `python` or `npx`) against the
@@ -219,7 +221,8 @@ codex-browser-bridge --surface computer --image-dir ./captures batch
 - `call` runs one tool invocation in a fresh worker.
 - `batch` reads newline-delimited `{"name":"js","arguments":{...}}` JSON objects
   (up to 1 MiB per line) on a single worker so JavaScript bindings persist across
-  steps.
+  steps. The first line may start with a UTF-8 BOM. A local input error after
+  a completed call ends its turn with `Stop` and exits nonzero.
 - `--image-dir` (valid with `call` or `batch`) writes returned image blocks to
   files and attaches `bridge_artifacts` metadata while keeping the original
   base64 image blocks in stdout JSON.
@@ -264,7 +267,8 @@ never replayed. Closing the connection with an unanswered tool call is an
 interrupt; closing after the calls have settled is a normal stop. Hosts that
 keep a connection across turns can send the native lifecycle hook with their
 turn metadata. The bridge cannot infer host turn boundaries from MCP alone.
-Native JSON-RPC frames are limited to 64 MiB.
+Native JSON-RPC frames are limited to 64 MiB. Host request IDs may be strings
+or integers from `-(2^53 - 1)` through `2^53 - 1`, inclusive.
 
 An explicit `turn_ended` clears the matching execution context and rotates the
 default turn only after a successful response. JSON-RPC errors and

@@ -396,24 +396,34 @@ pub(super) fn is_missing_cleanup_tool(error: &Value) -> bool {
     let Some((before, after)) = message.split_once("turn_ended") else {
         return false;
     };
-    let separator = |c: char| c.is_ascii_whitespace() || matches!(c, ':' | '\'' | '"' | '`' | '.');
-    if after.starts_with(|c: char| !separator(c)) || before.ends_with(|c: char| !separator(c)) {
+    let separator = |c: char| c.is_ascii_whitespace() || matches!(c, ':' | '\'' | '"' | '`');
+    let prefix_separator = |c| c == '.' || separator(c);
+    let after = match after.strip_prefix('.') {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest,
+        _ => after,
+    };
+    if after.starts_with(|c: char| !separator(c))
+        || before.ends_with(|c: char| !prefix_separator(c))
+    {
         return false;
     }
-    let before = before.trim_end_matches(separator);
+    let before = before.trim_end_matches(prefix_separator);
     let after = after.trim_start_matches(separator);
+    let ends_with_phrase = |phrase: &str| {
+        before
+            .strip_suffix(phrase)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(prefix_separator))
+    };
     [
         "unknown tool",
         "no such tool",
         "tool not found",
         "method not found",
     ]
-    .iter()
-    .any(|phrase| {
-        before
-            .strip_suffix(phrase)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(separator))
-    }) || (matches!(before, "" | "tool") && matches!(after, "not found" | "was not found"))
+    .into_iter()
+    .any(ends_with_phrase)
+        || ((before.is_empty() || ends_with_phrase("tool"))
+            && matches!(after, "not found" | "was not found"))
 }
 
 enum RequestKind {
@@ -429,7 +439,7 @@ struct PendingRequest {
 }
 
 #[derive(Default)]
-struct Pending {
+pub(super) struct Pending {
     active: BTreeMap<String, PendingRequest>,
     // Cancellation releases an active slot. A worker may never send a final response.
     retired: VecDeque<PendingRequest>,
@@ -448,6 +458,13 @@ impl Pending {
     }
 
     fn retire(&mut self, id: &str, turns: &mut TurnTracker) {
+        if self
+            .active
+            .get(id)
+            .is_some_and(|r| !r.dispatched || matches!(r.kind, RequestKind::Initialize))
+        {
+            return;
+        }
         let Some(request) = self.active.remove(id) else {
             return;
         };
@@ -498,7 +515,7 @@ impl Pending {
     }
 }
 
-enum Destination {
+pub(super) enum Destination {
     Native(Value),
     Local(Value),
     Ignore,
@@ -509,7 +526,7 @@ fn local_error(id: Value, code: i32, message: impl Into<String>) -> Destination 
     )
 }
 
-fn route_host(
+pub(super) fn route_host(
     mut row: Value,
     pending: &mut Pending,
     turns: &mut TurnTracker,
@@ -528,11 +545,16 @@ fn route_host(
             Destination::Native(row)
         };
     };
-    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+    const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+    if !(id.is_string()
+        || id
+            .as_i64()
+            .is_some_and(|n| (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n)))
+    {
         return local_error(
             Value::Null,
             -32600,
-            "request id must be a string or integer",
+            "request id must be a string or safe integer",
         );
     }
     let key = id.to_string();
@@ -704,6 +726,11 @@ where
                             // After a tombstone expires an uncorrelated late catalog still obeys launch policy.
                             if let Some(result) = row.get_mut("result") { tools.filter_catalog(result); }
                         }
+                    } else if row["method"] == "notifications/cancelled" && row.get("id").is_none() {
+                        if let Some(id) = row["params"].get("requestId").map(Value::to_string) {
+                            reverse_replies.remove(&id);
+                            native_writer.forget_reverse_reply(&id);
+                        }
                     } else if let Some(reply) = noninteractive_reply(&row, CLIENT_ENDED) {
                         let key = row["id"].to_string();
                         if reverse_replies.contains_key(&key) {
@@ -719,8 +746,14 @@ where
                 }
                 flushed = native_writer.flush_next("native transport write timed out", |id| pending.dispatch(id, &mut turns)), if !native_eof && native_writer.has_outbound() => {
                     match flushed {
-                        Ok(Some(FrameTag::Cancellation(id))) => pending.retire(&id, &mut turns),
-                        Ok(Some(FrameTag::ReverseReply(id))) => { reverse_replies.remove(&id); }
+                        Ok(Some(FrameTag::Cancellation(id))) => {
+                            pending.retire(&id, &mut turns);
+                            native_writer.forget_cancellation(&id);
+                        }
+                        Ok(Some(FrameTag::ReverseReply(id))) => {
+                            reverse_replies.remove(&id);
+                            native_writer.forget_reverse_reply(&id);
+                        }
                         Ok(None | Some(FrameTag::Request(_))) => {}
                         Err(error) => {
                             write_failed = true;

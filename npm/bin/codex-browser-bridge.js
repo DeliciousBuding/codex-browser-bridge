@@ -20,9 +20,12 @@ if (!fs.existsSync(exe)) {
 }
 
 const child = spawn(exe, process.argv.slice(2), { stdio: "inherit" });
-const forwardSignal = (signal) => child.kill(signal);
-process.on("SIGINT", forwardSignal);
-process.on("SIGTERM", forwardSignal);
+// Windows delivers console Ctrl+C to the child too. Keep the wrapper alive
+// while the bridge cleans up, since child.kill() would terminate it immediately.
+const windows = process.platform === "win32";
+const signals = windows ? ["SIGINT"] : ["SIGINT", "SIGTERM"];
+const onSignal = windows ? () => {} : (signal) => child.kill(signal);
+for (const signal of signals) process.on(signal, onSignal);
 
 child.once("error", (err) => {
   console.error(`failed to start ${executable}: ${err.message}`);
@@ -30,8 +33,7 @@ child.once("error", (err) => {
 });
 
 child.once("exit", (code, signal) => {
-  process.removeListener("SIGINT", forwardSignal);
-  process.removeListener("SIGTERM", forwardSignal);
-  if (signal) process.kill(process.pid, signal);
-  else process.exitCode = code;
+  for (const name of signals) process.removeListener(name, onSignal);
+  if (!windows && signal) process.kill(process.pid, signal);
+  else process.exitCode = code ?? 1;
 });

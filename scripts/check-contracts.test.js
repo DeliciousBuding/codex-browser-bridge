@@ -20,7 +20,7 @@ function run(script, cwd, args = []) {
   return result;
 }
 
-test("only action references in workflow steps require pinned SHAs", t => {
+test("external step actions and reusable workflows require pinned SHAs", t => {
   const root = fixture(t);
   const workflows = path.join(root, ".github", "workflows");
   fs.mkdirSync(workflows, { recursive: true });
@@ -31,6 +31,10 @@ test("only action references in workflow steps require pinned SHAs", t => {
     steps:
       - uses: example/sample@v1
 jobs:
+  reusable:
+    uses: example/tools/.github/workflows/ci.yml@${"b".repeat(40)} # v1
+  local:
+    uses: ./.github/workflows/x.yml
   check:
     steps:
       # uses: example/comment@v1
@@ -50,10 +54,12 @@ jobs:
   const valid = run(script, root);
   assert.equal(valid.status, 0, valid.stderr);
   fs.appendFileSync(file, "      -   uses: example/unpinned@v1\n      - name: Other step\n        uses: example/named@main\n");
+  fs.appendFileSync(file, "  floating:\n    uses: example/tools/.github/workflows/ci.yml@v1\n");
   const invalid = run(script, root);
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /full commit SHA: example\/unpinned@v1/);
   assert.match(invalid.stderr, /full commit SHA: example\/named@main/);
+  assert.match(invalid.stderr, /full commit SHA: example\/tools\/\.github\/workflows\/ci\.yml@v1/);
 });
 
 test("a job timeout cannot satisfy the CI test and coverage step timeouts", t => {

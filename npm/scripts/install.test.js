@@ -586,6 +586,24 @@ test("wrapper preserves argv and the child's exit code", { skip: unsupportedLibc
   assert.strictEqual(result.stdout.trim(), "argument with spaces");
 });
 
+test("Windows wrapper waits for child cleanup after its SIGINT handler runs", {
+  skip: process.platform !== "win32" && "requires Windows wrapper",
+}, t => {
+  const wrapper = wrapperFixture(t);
+  const preload = path.join(path.dirname(wrapper), "console-event.js");
+  fs.writeFileSync(preload, `
+    const assert = require('node:assert/strict');
+    setImmediate(() => assert.ok(process.emit('SIGINT', 'SIGINT')));
+    process.once('exit', () => assert.equal(process.listenerCount('SIGINT'), 0));
+  `);
+  const child = "setTimeout(() => { console.log('cleanup complete'); process.exitCode = 7; }, 100)";
+  const result = spawnSync(process.execPath, ["--require", preload, wrapper, "-e", child], {
+    encoding: "utf8", timeout: 5000,
+  });
+  assert.strictEqual(result.status, 7, result.stderr);
+  assert.strictEqual(result.stdout.trim(), "cleanup complete");
+});
+
 for (const signal of ["SIGINT", "SIGTERM"]) {
   test(`wrapper forwards ${signal} and exits with the child's signal`, {
     skip: process.platform === "win32" ? "requires POSIX signal delivery" : unsupportedLibc, timeout: 10000,

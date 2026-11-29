@@ -76,7 +76,8 @@ src/
   native/transport.rs  worker 进程树、stdio 帧读写与缓冲上限
   native/relay.rs      全双工 MCP 转发、调用关联与 turn 清理
   native/client.rs     CLI、目录查询与 doctor
-  native/tests.rs  native 模块的单元测试（relay、launch 策略、清理与 CLI 结果）
+  native/tests.rs      native 模块的单元测试（relay、launch 策略、清理与 CLI 结果）
+  native/proptests.rs  基于 proptest 的状态机与协议不变量属性测试
   cli.rs        tools/call/batch 子命令定义
   logging.rs    日志初始化
 tests/

@@ -31,9 +31,10 @@ for (const file of workflows) {
     const indent = spaces.length + dash.length;
     const parentIndentLimit = dash ? spaces.length : indent - 1;
     while (parents.length && parents.at(-1).indent > parentIndentLimit) parents.pop();
-    const step = parents.length === 3 && parents[0].key === "jobs" && parents[2].key === "steps";
+    const job = parents[0]?.key === "jobs" && parents.length === 2 && !dash;
+    const step = parents[0]?.key === "jobs" && parents.length === 3 && parents[2].key === "steps";
     parents.push({ key, indent });
-    if (!step || key !== "uses") return;
+    if (key !== "uses" || !(job || step)) return;
 
     const spec = value.split(/[#\s]/, 1)[0].replace(/^["']|["']$/g, "");
     if (spec.startsWith("./") || spec.startsWith("../")) {

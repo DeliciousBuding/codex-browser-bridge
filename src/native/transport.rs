@@ -31,22 +31,41 @@ impl OwnedProcess {
             .command_mut()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        let mut child = command
+        let child = command
             .spawn()
             .with_context(|| format!("start native {}", launch.server.name()))?;
-        let input = child.stdin().take().context("native stdin missing")?;
-        let output = child.stdout().take().context("native stdout missing")?;
-        Ok((
-            Self {
-                child,
-                closed: false,
-            },
-            output,
-            input,
-        ))
+        let mut process = Self {
+            child,
+            closed: false,
+        };
+        let input = process
+            .child
+            .stdin()
+            .take()
+            .context("native stdin missing")?;
+        let output = process
+            .child
+            .stdout()
+            .take()
+            .context("native stdout missing")?;
+        Ok((process, output, input))
     }
 
     pub(super) async fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let graceful =
+            match tokio::time::timeout(Duration::from_secs(3), self.wait_before_reaping()).await {
+                Ok(Err(error)) if error.downcast_ref() == Some(&rustix::io::Errno::CHILD) => {
+                    self.closed = true;
+                    return Err(error
+                        .context("native launcher already reaped; process group ownership lost"));
+                }
+                outcome => outcome,
+            };
+        #[cfg(windows)]
         let graceful = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
         tracing::debug!(
             graceful = matches!(graceful, Ok(Ok(_))),
@@ -70,11 +89,34 @@ impl OwnedProcess {
         self.closed = true;
         Ok(())
     }
+
+    #[cfg(unix)]
+    async fn wait_before_reaping(&mut self) -> Result<()> {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        use tokio::signal::unix::{signal, SignalKind};
+        let pid = self
+            .child
+            .id()
+            .and_then(|n| Pid::from_raw(n as i32))
+            .ok_or(rustix::io::Errno::CHILD)?;
+        let mut exits = signal(SignalKind::child())?;
+        // wait() can reap the leader while grandchildren still own the group.
+        // WNOWAIT pins its PID until start_kill has finished with the group.
+        while waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+        )?
+        .is_none()
+        {
+            exits.recv().await.context("child signal stream closed")?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
-        if !self.closed {
+        if !self.closed && (cfg!(windows) || self.child.id().is_some()) {
             let _ = self.child.start_kill();
         }
     }
@@ -150,11 +192,19 @@ impl<W: AsyncWrite + Unpin> JsonWriter<W> {
         Ok(())
     }
 
-    // A reply may arrive before a queued cancellation finishes flushing. Its
-    // receipt must not retire a later request which reuses the same id.
+    // Once an ID is released, queued frames must still be forwarded but must
+    // no longer change the state of a later request that reuses the ID.
     pub(super) fn forget_cancellation(&mut self, id: &str) {
+        self.forget_tags(|tag| matches!(tag, FrameTag::Cancellation(key) if key == id));
+    }
+
+    pub(super) fn forget_reverse_reply(&mut self, id: &str) {
+        self.forget_tags(|tag| matches!(tag, FrameTag::ReverseReply(key) if key == id));
+    }
+
+    fn forget_tags(&mut self, matches: impl Fn(&FrameTag) -> bool) {
         for frame in &mut self.outbound {
-            if matches!(&frame.tag, Some(FrameTag::Cancellation(key)) if key == id) {
+            if frame.tag.as_ref().is_some_and(&matches) {
                 frame.tag = None;
             }
         }
@@ -231,7 +281,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> JsonTransport<R, W> {
     pub(super) fn for_side(reader: R, writer: W, side: &'static str) -> Self {
         Self {
             reader: JsonReader {
-                reader: BufReader::new(reader),
+                reader: BufReader::with_capacity(64 * 1024, reader),
                 buffer: Vec::new(),
                 side,
             },
@@ -280,6 +330,18 @@ pub(super) fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
 }
 
 pub(super) async fn shutdown_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+        let (mut interrupt, mut brk, mut close) =
+            (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok());
+        tokio::select! {
+            Some(()) = async { interrupt.as_mut()?.recv().await } => {},
+            Some(()) = async { brk.as_mut()?.recv().await } => {},
+            Some(()) = async { close.as_mut()?.recv().await } => {},
+            else => std::future::pending::<()>().await,
+        }
+    }
     #[cfg(unix)]
     {
         if let Ok(mut term) =
@@ -288,6 +350,6 @@ pub(super) async fn shutdown_signal() {
             tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
             return;
         }
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }

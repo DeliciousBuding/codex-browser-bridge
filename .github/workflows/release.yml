@@ -333,7 +333,7 @@ jobs:
             echo "$PACKAGE_NAME@$VERSION is not published yet; release assets may be staged."
             exit 0
           fi
-          PACK_DIR="$(mktemp -d)"
+          PACK_DIR="$(node -p 'require("fs").mkdtempSync(require("path").join(require("os").tmpdir(), "npm-pack-"))')"
           npm pack "$PACKAGE_NAME@$VERSION" --json --pack-destination "$PACK_DIR" > "$PACK_DIR/pack.json"
           node - "$PACK_DIR" <<'NODE'
           const { execFileSync } = require("child_process");

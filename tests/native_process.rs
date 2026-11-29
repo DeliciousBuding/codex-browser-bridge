@@ -631,6 +631,89 @@ fn native_cli_batch_preserves_structured_rpc_errors_and_stops() {
 }
 
 #[test]
+fn native_batch_accepts_initial_bom_and_stops_on_idle_input_error() {
+    let fixture = Fixture::new();
+    let output = run_output(
+        fixture.command().arg("batch"),
+        b"\xef\xbb\xbf{\"name\":\"js\"}\n\xef\xbb\xbf{}\n",
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid batch JSON at line 2"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["content"][0]["text"], "synthetic response");
+    let frames = fixture.frames();
+    assert_eq!(
+        frames.last().unwrap()["params"]["arguments"]["hook_event_name"],
+        "Stop"
+    );
+    assert!(!frames
+        .iter()
+        .any(|row| row["method"] == "notifications/cancelled"));
+    fixture.assert_processes_exited();
+}
+
+#[cfg(windows)]
+#[test]
+fn hidden_worker_has_its_own_console_and_bridge_handles_ctrl_break() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    // Run the sender in a private hidden console. CTRL_BREAK is addressed only
+    // to its bridge process group, never to the test runner or its terminal.
+    std::fs::write(root.join("native_mcp.py"), r#"
+import ctypes, json, os, sys
+pids = (ctypes.c_uint32 * 32)()
+count = ctypes.windll.kernel32.GetConsoleProcessList(pids, len(pids))
+private = count == 1 and pids[0] == os.getpid()
+for line in sys.stdin:
+    row = json.loads(line)
+    with open('frames.jsonl', 'a') as log:
+        log.write(line)
+    if 'id' in row:
+        result = {'protocolVersion':'2025-06-18'} if row['method'] == 'initialize' else {'privateConsole':private}
+        print(json.dumps({'id':row['id'], 'result':result}), flush=True)
+"#).unwrap();
+    let driver = r#"
+import json, signal, subprocess, sys
+with subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                      creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as bridge:
+    try:
+        bridge.stdin.write('{"name":"js"}\n')
+        bridge.stdin.flush()
+        assert json.loads(bridge.stdout.readline())['privateConsole']
+        bridge.send_signal(signal.CTRL_BREAK_EVENT)
+        assert bridge.wait(timeout=12) == 1
+    finally:
+        if bridge.poll() is None:
+            bridge.kill()
+"#;
+    let mut command = Command::new(python_executable());
+    command
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args([
+            "-c",
+            driver,
+            env!("CARGO_BIN_EXE_codex-browser-bridge"),
+            "--surface",
+            "computer",
+            "--native-config",
+        ])
+        .arg(root.join("config.json"))
+        .arg("batch");
+    let output = run_output(&mut command, b"");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fixture.frames().last().unwrap()["params"]["arguments"]["hook_event_name"],
+        "Interrupt"
+    );
+}
+
+#[test]
 fn native_cli_checks_initialize_protocol_before_sending_initialized() {
     for (version, supported) in [
         ("2024-11-05", true),
@@ -1005,6 +1088,97 @@ fn malformed_codex_config_toml_redacts_source_line() {
     );
     assert!(!stderr.contains("private-secret-value"), "{stderr}");
     assert!(!stderr.contains("[broken"), "{stderr}");
+}
+
+#[test]
+fn discovery_requires_a_home_or_explicit_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let config_dir = profile.join(".codex");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let row = "[mcp_servers.node_repl]\ncommand='worker'\n";
+    std::fs::write(config_dir.join("config.toml"), row).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"));
+    command
+        .args(["--mode", "discover"])
+        .current_dir(&profile)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE");
+    for codex_home in [Some(""), Some(" \t"), None] {
+        if let Some(value) = codex_home {
+            command.env("CODEX_HOME", value);
+        } else {
+            command.env_remove("CODEX_HOME");
+        }
+        let output = run_output(&mut command, b"");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot locate Codex home"));
+    }
+    let read_source = |command: &mut Command| {
+        let output = run_output(command, b"");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["config_source"]["path"].clone()
+    };
+    assert_eq!(
+        read_source(command.env("CODEX_HOME", ".codex")),
+        json!(config_dir.join("config.toml"))
+    );
+    command.env("CODEX_HOME", " ").env("HOME", &profile);
+    #[cfg(unix)]
+    command.env("USERPROFILE", dir.path());
+    #[cfg(windows)]
+    command.env("USERPROFILE", " ");
+    assert_eq!(
+        read_source(&mut command),
+        json!(config_dir.join("config.toml"))
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        read_source(command.env("USERPROFILE", &profile).env("HOME", dir.path())),
+        json!(config_dir.join("config.toml"))
+    );
+    let explicit = dir.path().join("explicit.json");
+    std::fs::write(
+        &explicit,
+        r#"{"mcpServers":{"node_repl":{"command":"worker"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_source(
+            command
+                .env_remove("HOME")
+                .env_remove("USERPROFILE")
+                .arg("--native-config")
+                .arg(&explicit)
+        ),
+        json!(explicit)
+    );
+}
+
+#[test]
+fn toml_discovery_rejects_nonfinite_timeouts() {
+    let dir = tempfile::tempdir().unwrap();
+    for field in ["startup_timeout_sec", "tool_timeout_sec"] {
+        for value in ["nan", "inf", "-inf"] {
+            std::fs::write(
+                dir.path().join("config.toml"),
+                format!("[mcp_servers.node_repl]\ncommand='worker'\n{field}={value}\n"),
+            )
+            .unwrap();
+            let output = run_output(
+                Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
+                    .args(["--mode", "discover"])
+                    .env("CODEX_HOME", dir.path()),
+                b"",
+            );
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(field));
+        }
+    }
 }
 
 #[test]

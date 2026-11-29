@@ -81,6 +81,7 @@ fn native_launch_rejects_invalid_absolute_command_and_timeouts() {
     let directory = tempfile::tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
     for (name, row, expected) in [
+        ("empty-command", json!({"command":" \t"}), "nonempty"),
         (
             "missing-command",
             json!({
@@ -113,6 +114,41 @@ fn native_launch_rejects_invalid_absolute_command_and_timeouts() {
         let error = Launch::discover(NativeServer::Computer, Some(&path)).unwrap_err();
         assert!(error.to_string().contains(expected), "{name}: {error:#}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_close_detects_loss_of_group_ownership() {
+    use rustix::process::{waitpid, Pid, WaitOptions};
+    let launch = Launch::from_toml(
+        NativeServer::Browser,
+        "[mcp_servers.node_repl]\ncommand='sh'\nargs=['-c', 'echo $$']",
+        "config.toml".into(),
+    )
+    .unwrap()
+    .unwrap();
+    let (mut process, output, input) = OwnedProcess::spawn(&launch).unwrap();
+    drop(input);
+    let mut line = String::new();
+    let mut reader = BufReader::new(output);
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = Pid::from_raw(line.trim().parse().unwrap()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while waitpid(Some(pid), WaitOptions::NOHANG).unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), process.close())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("process group ownership lost"));
+    assert!(error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::CHILD));
 }
 
 #[cfg(windows)]
@@ -149,6 +185,25 @@ fn windows_program_resolution_uses_constructed_path() {
         &std::env::current_dir().unwrap()
     )
     .is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_resolves_dotted_names_and_skips_empty_path_entries() {
+    let cwd = tempfile::tempdir().unwrap();
+    let bin = cwd.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let environment = BTreeMap::from([
+        ("PATH".into(), ";bin;;".into()),
+        ("PATHEXT".into(), ".exe".into()),
+    ]);
+    let resolve = |name| resolve_program(name, &environment, cwd.path()).map(PathBuf::from);
+    std::fs::write(cwd.path().join("cwd-only.exe"), []).unwrap();
+    assert!(resolve("cwd-only").is_err());
+    std::fs::write(bin.join("runtime.v22.exe"), []).unwrap();
+    assert_eq!(resolve("runtime.v22").unwrap(), bin.join("runtime.v22.exe"));
+    std::fs::write(bin.join("runtime.v22"), []).unwrap();
+    assert_eq!(resolve("runtime.v22").unwrap(), bin.join("runtime.v22"));
 }
 
 #[test]
@@ -1517,7 +1572,7 @@ fn direct_computer_config_accepts_bom_and_reports_source() {
 #[test]
 fn file_url_preserves_platform_paths() {
     #[cfg(unix)]
-    assert_eq!(path_to_file_url(Path::new(r"/a\b")), "file:///a%5Cb");
+    assert_eq!(path_to_file_url(Path::new("/a\\b\tc")), "file:///a%5Cb%09c");
     #[cfg(windows)]
     {
         assert_eq!(
@@ -1525,8 +1580,8 @@ fn file_url_preserves_platform_paths() {
             "file://server/share/a%20b"
         );
         assert_eq!(
-            path_to_file_url(Path::new(r"\\?\C:\a b")),
-            "file:///C:/a%20b"
+            path_to_file_url(Path::new("\\\\?\\C:\\a b\x7f")),
+            "file:///C:/a%20b%7F"
         );
     }
 }
@@ -1847,6 +1902,33 @@ async fn reader_skips_whitespace_through_eof() {
 }
 
 #[tokio::test]
+async fn reader_uses_large_reads_for_large_frames() {
+    struct Reads<'a> {
+        bytes: &'a [u8],
+        calls: usize,
+    }
+    impl AsyncRead for Reads<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.calls += 1;
+            std::pin::Pin::new(&mut self.bytes).poll_read(cx, buf)
+        }
+    }
+    let object = json!({"text":"x".repeat(128 * 1024)});
+    let line = format!("{object}\n");
+    let input = Reads {
+        bytes: line.as_bytes(),
+        calls: 0,
+    };
+    let mut transport = JsonTransport::new(input, tokio::io::sink());
+    assert_eq!(receive(&mut transport).await, object);
+    assert!(transport.reader.reader.get_ref().calls <= 3);
+}
+
+#[tokio::test]
 async fn host_error_during_partial_native_write_never_appends_cleanup() {
     use tokio::io::AsyncReadExt;
     let (mut client, server, task) = test_relay(8);
@@ -1881,12 +1963,17 @@ async fn host_error_during_partial_native_write_never_appends_cleanup() {
 
 #[test]
 fn cleanup_errors_must_identify_missing_hook() {
+    assert!(is_missing_cleanup_tool(&json!({
+        "code":-32603, "message":"MCP error: tool 'turn_ended' not found"
+    })));
     for (code, message) in [
         (-32601, "internal callback failed"),
         (-32603, "method not found"),
         (-32603, "unknown tool foo"),
+        (-32603, "unknown tool turn_ended.extra"),
         (-32603, "cache entry for turn_ended not found"),
         (-32603, "notunknown tool turn_ended"),
+        (-32603, "MCP error: subtool 'turn_ended' not found"),
         (-32601, "turn_ended: dependency not found"),
         (-32603, "turn_ended failed: unknown tool helper"),
     ] {
@@ -1894,6 +1981,61 @@ fn cleanup_errors_must_identify_missing_hook() {
             &json!({"code":code,"message":message})
         ));
     }
+}
+
+#[test]
+fn request_ids_match_javascript_integer_boundaries() {
+    const LIMIT: i64 = (1 << 53) - 1;
+    let mut pending = Pending::default();
+    let mut turns = TurnTracker::new();
+    let mut route = |id| {
+        route_host(
+            json!({"id":id, "method":"ping"}),
+            &mut pending,
+            &mut turns,
+            &ToolPolicy::default(),
+        )
+    };
+    for id in [json!(LIMIT + 1), json!(-LIMIT - 1), json!(u64::MAX)] {
+        let Destination::Local(reply) = route(id) else {
+            panic!("unsafe request id accepted")
+        };
+        assert_eq!(
+            reply["error"],
+            json!({"code":-32600, "message":"request id must be a string or safe integer"})
+        );
+        assert_eq!(reply["id"], Value::Null);
+    }
+    for id in [json!(LIMIT), json!(-LIMIT), json!(u64::MAX.to_string())] {
+        assert!(matches!(route(id.clone()), Destination::Native(row) if row["id"] == id));
+    }
+}
+
+#[tokio::test]
+async fn cancellations_preserve_initialize_and_requests_with_ids() {
+    let (mut host, mut native, task) = test_relay(32768);
+    for (method, id, cancel_id) in [("initialize", 10, None), ("ping", 20, Some(21))] {
+        send(&mut host, json!({"method":method,"id":id})).await;
+        assert_eq!(receive(&mut native).await["id"], id);
+        let mut cancel = json!({"method":"notifications/cancelled","params":{"requestId":id}});
+        if let Some(cancel_id) = cancel_id {
+            cancel["id"] = json!(cancel_id);
+        }
+        send(&mut host, cancel.clone()).await;
+        assert_eq!(receive(&mut native).await, cancel);
+        send(&mut host, json!({"method":"ping","id":id})).await;
+        assert_eq!(receive(&mut host).await["error"]["code"], -32600);
+        for completed in Some(id).into_iter().chain(cancel_id) {
+            send(&mut native, json!({"id":completed,"result":{}})).await;
+            assert_eq!(receive(&mut host).await["id"], completed);
+        }
+    }
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1937,6 +2079,45 @@ async fn cancelled_catalog_keeps_its_id_until_response() {
         .unwrap()
         .unwrap();
     assert!(server.receive().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn duplicate_cancel_flush_preserves_queued_js_reusing_the_ping_id() {
+    let (mut host, mut worker, task) = test_relay(64);
+    send(&mut host, json!({"method":"ping","id":1})).await;
+    assert_eq!(receive(&mut worker).await["method"], "ping");
+    // Each cancellation is larger than the pipe. The local error proves both
+    // were queued while the first was still waiting for the worker to read.
+    let cancel = json!({"method":"notifications/cancelled","params":{"requestId":1,"reason":"x".repeat(128)}});
+    for _ in 0..2 {
+        send(&mut host, cancel.clone()).await;
+    }
+    send(&mut host, json!([])).await;
+    assert_eq!(receive(&mut host).await["error"]["code"], -32600);
+    assert_eq!(receive(&mut worker).await, cancel);
+
+    send(
+        &mut host,
+        json!({"method":"tools/call","id":1,"params":{"name":"js"}}),
+    )
+    .await;
+    send(&mut host, json!([])).await;
+    assert_eq!(receive(&mut host).await["error"]["code"], -32600);
+    assert_eq!(receive(&mut worker).await, cancel);
+    let js = receive(&mut worker).await;
+    assert_eq!(js["id"], 1);
+    assert_eq!(js["params"]["name"], "js");
+    send(&mut worker, json!({"id":1,"result":{}})).await;
+    assert_eq!(receive(&mut host).await["result"], json!({}));
+    drop(host);
+    let hook = receive(&mut worker).await;
+    assert_eq!(hook["params"]["arguments"]["hook_event_name"], "Stop");
+    send(&mut worker, json!({"id":hook["id"],"result":{}})).await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -2176,6 +2357,63 @@ async fn eof_settles_only_reverse_requests_without_a_delivered_host_reply() {
         .unwrap()
         .unwrap();
     assert!(server.receive().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn worker_cancelled_reverse_requests_release_capacity_and_need_no_eof_reply() {
+    for count in [1, MAX_ACTIVE_REQUESTS + 1] {
+        let (mut host, mut worker, task) = test_relay(32768);
+        for id in 1..=count {
+            for row in [
+                json!({"id":id,"method":"elicitation/create"}),
+                json!({"method":"notifications/cancelled","params":{"requestId":id}}),
+            ] {
+                send(&mut worker, row.clone()).await;
+                assert_eq!(receive(&mut host).await, row);
+            }
+        }
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(worker.receive().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn old_reverse_reply_cannot_settle_a_reused_worker_id() {
+    let (mut host, mut worker, task) = test_relay(64);
+    let request = json!({"id":1,"method":"elicitation/create"});
+    send(&mut worker, request.clone()).await;
+    assert_eq!(receive(&mut host).await, request);
+    let reply = json!({"id":1,"result":{"action":"accept","data":"x".repeat(128)}});
+    send(&mut host, reply.clone()).await;
+    // Leave the reply partially written while the worker reuses the ID.
+    let prefix = tokio::time::timeout(Duration::from_secs(2), worker.reader.reader.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!prefix.is_empty() && !prefix.contains(&b'\n'));
+    for row in [
+        json!({"method":"notifications/cancelled","params":{"requestId":1}}),
+        request,
+    ] {
+        send(&mut worker, row.clone()).await;
+        assert_eq!(receive(&mut host).await, row);
+    }
+    assert_eq!(receive(&mut worker).await, reply);
+    drop(host);
+    assert_eq!(
+        receive(&mut worker).await,
+        json!({"jsonrpc":"2.0","id":1,"result":{"action":"cancel"}})
+    );
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
