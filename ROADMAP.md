@@ -17,7 +17,7 @@ Current contracts and verification status:
 [docs/native-computer-use.md](docs/native-computer-use.md) and
 [CHANGELOG.md](CHANGELOG.md).
 
-## Delivered (`v2.0.0` – `v3.0.3`)
+## Delivered (`v2.0.0` – `v3.0.4`)
 
 - **Native-only relay (`v3.0.1`)**: `--surface native-browser` (default)
   relays the installed Codex `node_repl` Browser runtime and `--surface

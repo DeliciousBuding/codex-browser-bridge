@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [3.0.4] - 2026-11-29
+
+### 新增
+
+- 新增 10 组 `proptest` 状态机与协议不变量属性测试（`src/native/proptests.rs`），并落地精简的功能验证矩阵（[docs/FEATURE_MAP.md](docs/FEATURE_MAP.md)）。
+
+### 修复
+
+- 通过 `process_wrap::tokio::CreationFlags` 在 Windows `JobObject` 下保留 `CREATE_NO_WINDOW`，补充 Windows `CTRL_BREAK_EVENT` / `CTRL_CLOSE_EVENT` 关闭监听；Unix 退出清理使用 `waitid(WNOWAIT)` 锁定进程组长 PID 再回收后代，并兼容 macOS/XNU 仅余僵尸组长时 `killpg` 返回的 `EPERM`。
+- 加固中继取消与轮次归属：按执行 ID 而非 turn key 抑制未确认的 `turn_ended`，宿主取消在途工具后 EOF 按 `Interrupt` 清理并释放活跃槽位（保留 1,024 条有界取消历史），防重复取消加 ID 复用触发 panic，Host EOF 时收口已转发的反向请求并支持 worker 主动取消释放槽位，拒绝超过 JS 安全范围的整数 ID（`|n| > 2^53 - 1`），并用完整 `_meta` 消歧部分 `turn_ended` 参数。
+- 避免 CLI stdout `BrokenPipe` panic 绕过 `turn_ended` 清理，严格校验单载荷 JSON-RPC 响应与布尔型 `isError`，`batch` 支持首行 UTF-8 BOM，`--image-dir` 失败时回滚已写文件，消除 CLI 响应深拷贝并将读缓冲扩至 64 KiB。
+- 空 `CODEX_HOME` 或缺失平台主目录时直接报错而不读取当前目录配置；TOML 行直接反序列化以拒绝 `nan`/`inf` 超时，拒绝空白命令，Windows 带点裸命令回退 `PATHEXT` 并跳过空 `PATH` 段，覆盖后的相对 CA 路径保持绝对化，并转义 `file://` URL 中的控制与保留字符。
+- 加固 npm 安装器与包装器：代理 `CONNECT` 提前关闭时非零退出，改用临时文件加原子重命名安装且不跟随符号链接，正确处理非 443 端口、`NO_PROXY` 端口、仅 HTTPS 重定向及内置校验清单权威性；Windows `Ctrl+C` 等待 Rust 完成清理，POSIX 正确转发 `SIGINT`/`SIGTERM`。
+- 将 `rustix` 升至 `1.1.6`（修复 `RUSTSEC-2026-0486`），移除未使用的 Cargo 依赖（`which`、`assert_cmd`、`predicates`），修复发布漂移守卫在 Windows Git Bash 的临时路径问题，并补齐 job 级可复用 workflow、测试步骤超时、客户端 transport 字段与 `--prev-tag` 校验。
+
 ## [3.0.3] - 2026-11-29
 
 ### 修复

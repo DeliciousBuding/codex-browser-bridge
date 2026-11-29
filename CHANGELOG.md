@@ -6,6 +6,21 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.4] - 2026-11-29
+
+### Added
+
+- Added 10 `proptest` stateful and protocol-invariant test suites (`src/native/proptests.rs`) and a concise surface verification matrix ([docs/FEATURE_MAP.md](docs/FEATURE_MAP.md)).
+
+### Fixed
+
+- Preserved `CREATE_NO_WINDOW` under Windows `JobObject` via `process_wrap::tokio::CreationFlags`, handled Windows `CTRL_BREAK_EVENT` and `CTRL_CLOSE_EVENT` during shutdown, pinned Unix process-group leaders with `waitid(WNOWAIT)` before descendant termination, and tolerated macOS/XNU `EPERM` when only the exited zombie leader remains.
+- Hardened relay cancellation and turn ownership: suppress unanswered `turn_ended` by execution ID instead of turn key, emit `Interrupt` when a host-cancelled tool never settles before EOF, release active request slots for cancelled calls with a bounded 1,024-item history, guard against panics on duplicate cancellations with ID reuse, settle forwarded worker reverse requests on host EOF and release worker-cancelled slots, reject JS-unsafe integer IDs (`|n| > 2^53 - 1`), and disambiguate partial `turn_ended` arguments using full `_meta`.
+- Prevented CLI stdout `BrokenPipe` from panicking past `turn_ended` cleanup, validated single-payload JSON-RPC responses and strict boolean `isError`, accepted an initial UTF-8 BOM in `batch`, rolled back partial `--image-dir` files on error, eliminated an unnecessary CLI result clone, and expanded the stdio read buffer to 64 KiB.
+- Failed closed when `CODEX_HOME` is empty or platform home is unset instead of reading CWD config, deserialized TOML launch rows directly so `nan`/`inf` timeouts are rejected, rejected empty commands, resolved dotted Windows commands via `PATHEXT` while skipping empty `PATH` segments, absolutized overridden CA paths, and percent-encoded control and RFC characters in `file://` URLs.
+- Hardened the npm installer and wrapper: fail nonzero on early proxy `CONNECT` EOF, install binaries atomically via temp file + rename without following symlinks, honor non-443 ports, `NO_PROXY` ports, HTTPS-only redirects, and authoritative embedded checksums, wait for Windows `Ctrl+C` cleanup instead of hard-killing the bridge, and forward POSIX `SIGINT`/`SIGTERM`.
+- Upgraded `rustix` to `1.1.6` (addressing `RUSTSEC-2026-0486`), removed unused Cargo dependencies (`which`, `assert_cmd`, `predicates`), fixed MSYS temp paths in the release drift guard, and extended repository contract checks to job-level reusable workflows, step timeouts, client transport schemas, and `--prev-tag`.
+
 ## [3.0.3] - 2026-11-29
 
 ### Fixed
