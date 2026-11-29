@@ -21,12 +21,21 @@ if (workflows.length === 0) failures.push("no workflow files found in .github/wo
 for (const file of workflows) {
   const rel = path.relative(process.cwd(), file).replace(/\\/g, "/");
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
-
+  const parents = [];
   lines.forEach((line, index) => {
-    const match = line.match(/^\s*(?:-\s*)?uses:\s*([^#\s]+)/);
-    if (!match) return;
+    // Track the indentation of mapping keys, including the first key after
+    // a sequence dash. Lines in run blocks remain children of `run`.
+    const field = /^( *)(- +)?(["']?)([\w.-]+)\3:(?:\s+(.*)|$)/.exec(line);
+    if (!field) return;
+    const [, spaces, dash = "", , key, value = ""] = field;
+    const indent = spaces.length + dash.length;
+    const parentIndentLimit = dash ? spaces.length : indent - 1;
+    while (parents.length && parents.at(-1).indent > parentIndentLimit) parents.pop();
+    const step = parents.length === 3 && parents[0].key === "jobs" && parents[2].key === "steps";
+    parents.push({ key, indent });
+    if (!step || key !== "uses") return;
 
-    const spec = match[1].replace(/^["']|["']$/g, "");
+    const spec = value.split(/[#\s]/, 1)[0].replace(/^["']|["']$/g, "");
     if (spec.startsWith("./") || spec.startsWith("../")) {
       return;
     }

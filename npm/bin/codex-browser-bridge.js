@@ -2,7 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { spawnSync } = require("child_process");
+const { spawn } = require("child_process");
 const { resolveTarget, runtimeGlibc } = require("../scripts/install");
 
 let executable;
@@ -19,11 +19,19 @@ if (!fs.existsSync(exe)) {
   process.exit(1);
 }
 
-const result = spawnSync(exe, process.argv.slice(2), { stdio: "inherit" });
+const child = spawn(exe, process.argv.slice(2), { stdio: "inherit" });
+const forwardSignal = (signal) => child.kill(signal);
+process.on("SIGINT", forwardSignal);
+process.on("SIGTERM", forwardSignal);
 
-if (result.error) {
-  console.error(`failed to start ${executable}: ${result.error.message}`);
+child.once("error", (err) => {
+  console.error(`failed to start ${executable}: ${err.message}`);
   process.exit(1);
-}
+});
 
-process.exit(result.status === null ? 1 : result.status);
+child.once("exit", (code, signal) => {
+  process.removeListener("SIGINT", forwardSignal);
+  process.removeListener("SIGTERM", forwardSignal);
+  if (signal) process.kill(process.pid, signal);
+  else process.exitCode = code;
+});

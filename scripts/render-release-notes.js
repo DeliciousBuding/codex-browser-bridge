@@ -66,7 +66,9 @@ function parseArgs(argv) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(options.version)) {
     fail(`invalid SemVer version ${options.version}`);
   }
-  if (options.prevTag) options.prevTag = options.prevTag.replace(/^v/, "");
+  if (options.prevTag !== null && (!options.prevTag.startsWith("v") || !parseSemver(options.prevTag))) {
+    fail(`invalid --prev-tag ${options.prevTag}; expected vX.Y.Z`);
+  }
   return options;
 }
 
@@ -179,7 +181,7 @@ function main() {
   if (chinese) parts.push(rewriteLinks(chinese, tag));
   parts.push(installBlock(options.version));
 
-  const prevTag = options.prevTag ? `v${options.prevTag}` : findPreviousTag(options.version);
+  const prevTag = options.prevTag || findPreviousTag(options.version);
   if (prevTag && compareSemver(prevTag, options.version) < 0) {
     parts.push(`**Full Changelog**: https://github.com/${REPO_SLUG}/compare/${prevTag}...${tag}`);
   } else if (options.version !== "0.1.0") {

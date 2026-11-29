@@ -1,12 +1,16 @@
 const assert = require("assert");
-const { EventEmitter } = require("events");
-const { spawnSync } = require("child_process");
+const { EventEmitter, once } = require("events");
+const { execFile, spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const net = require("net");
+const os = require("os");
 const path = require("path");
 const { PassThrough } = require("stream");
+const test = require("node:test");
+const execNode = require("util").promisify(execFile);
 const {
   buildConnectRequest,
+  connectTunnel,
   embeddedChecksum,
   findChecksum,
   install,
@@ -51,8 +55,6 @@ assert.deepStrictEqual(findChecksum(entries.map((entry) => `${entry.hash} *${ent
 });
 assert.strictEqual(findChecksum(`${hash} *codex-browser-bridge.exe`, "missing.exe"), undefined);
 
-const tmp = fs.mkdtempSync(path.join(require("os").tmpdir(), "codex-bridge-install-"));
-
 function fakeGet(routes) {
   return (url, _options, callback) => {
     const req = new EventEmitter();
@@ -78,6 +80,7 @@ function fakeGet(routes) {
 }
 
 async function run() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-install-"));
   try {
     fs.writeFileSync(
       path.join(tmp, "checksums.json"),
@@ -87,7 +90,7 @@ async function run() {
       hash,
       file: "codex-browser-bridge.exe",
     });
-    assert.strictEqual(embeddedChecksum("missing.exe", tmp), null);
+    assert.throws(() => embeddedChecksum("missing.exe", tmp), /checksum not found for missing\.exe in checksums\.json/);
 
     assert.strictEqual(sha256(Buffer.from("hello")), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
     assert.deepStrictEqual(resolveTarget("win32", "x64"), { asset: "codex-browser-bridge.exe", executable: "codex-browser-bridge.exe" });
@@ -317,7 +320,7 @@ async function run() {
       const calls = [];
       const result = await install({
         platform: "darwin", arch: cpu, env: {},
-        packageRoot: installRoot,
+        packageRoot: fetchedRoot,
         binDir: darwinOut, version: "1.10.0", log: () => {},
         requestBuffer: async (url) => {
           calls.push(url);
@@ -349,22 +352,6 @@ async function run() {
       } else {
         assert.ok(wrapper.stderr.includes(`${nativeName} is missing`), wrapper.stderr);
       }
-    }
-
-    // Exercise the real Unix wrapper without downloading/running a release.
-    // The isolated shell fixture proves executable selection, argv, and exit
-    // propagation, including an argument that must not be split by a shell.
-    if (process.platform === "linux" && nativeSupported) {
-      const wrapperRoot = path.join(tmp, "wrapper-root");
-      fs.mkdirSync(path.join(wrapperRoot, "bin"), { recursive: true });
-      fs.mkdirSync(path.join(wrapperRoot, "scripts"));
-      fs.copyFileSync(path.join(__dirname, "..", "package.json"), path.join(wrapperRoot, "package.json"));
-      fs.copyFileSync(path.join(__dirname, "install.js"), path.join(wrapperRoot, "scripts", "install.js"));
-      fs.copyFileSync(path.join(__dirname, "..", "bin", "codex-browser-bridge.js"), path.join(wrapperRoot, "bin", "codex-browser-bridge.js"));
-      fs.writeFileSync(path.join(wrapperRoot, "bin", "codex-browser-bridge"), '#!/bin/sh\nprintf \'%s\\n\' "$@"\nexit 7\n', { mode: 0o755 });
-      const wrapper = spawnSync(process.execPath, [path.join(wrapperRoot, "bin", "codex-browser-bridge.js"), "--mode", "argument with spaces"], { encoding: "utf8" });
-      assert.strictEqual(wrapper.status, 7, wrapper.stderr);
-      assert.strictEqual(wrapper.stdout, "--mode\nargument with spaces\n");
     }
 
     await assert.rejects(
@@ -436,7 +423,185 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error(err);
-  process.exit(1);
+test("installer and package helpers", run);
+
+function tempDirectory(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+async function listenProxy(t, onConnection) {
+  const server = net.createServer(onConnection);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return { host: "127.0.0.1", port: server.address().port };
+}
+
+test("CONNECT rejects immediate EOF and EOF between header chunks", { timeout: 5000 }, async (t) => {
+  const empty = await listenProxy(t, socket => socket.end());
+  const partial = await listenProxy(t, socket => socket.once("data", () => {
+    socket.write("HTTP/1.1 200 OK\r");
+    setTimeout(() => socket.end("\nHeader: partial\r\n\r"), 10);
+  }));
+  for (const proxy of [empty, partial]) {
+    await assert.rejects(connectTunnel(proxy, "example.com", 443, 1000), /proxy closed connection before CONNECT response completed/);
+  }
 });
+
+test("CONNECT accepts a complete header split across writes", { timeout: 5000 }, async (t) => {
+  const proxy = await listenProxy(t, socket => socket.once("data", () => {
+    socket.write("HTTP/1.1 200 OK\r\n\r");
+    setTimeout(() => socket.end("\n"), 10);
+  }));
+  const { socket } = await connectTunnel(proxy, "example.com", 443, 1000);
+  socket.destroy();
+});
+
+const unsupportedLibc = process.platform === "linux" && (() => {
+  try { resolveTarget(process.platform, process.arch, runtimeGlibc()); return false; }
+  catch { return "requires a supported native target"; }
+})();
+
+test("postinstall exits 1 when its proxy closes the CONNECT connection", { skip: unsupportedLibc, timeout: 10000 }, async (t) => {
+  let request;
+  const proxy = await listenProxy(t, socket => socket.once("data", data => {
+    request = data.toString();
+    socket.end();
+  }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(https_proxy|no_proxy)$/i.test(key)));
+  env.HTTPS_PROXY = `http://${proxy.host}:${proxy.port}`;
+  await assert.rejects(execNode(process.execPath, [require.resolve("./install")], { env, timeout: 5000 }), err => {
+    assert.strictEqual(err.code, 1);
+    assert.match(err.stderr, /proxy closed connection before CONNECT response completed/);
+    return true;
+  });
+  assert.match(request, /^CONNECT github\.com:443 HTTP\/1\.1/);
+});
+
+test("proxy selection and CONNECT respect the HTTPS destination port", { timeout: 5000 }, async (t) => {
+  let request;
+  const proxy = await listenProxy(t, socket => socket.once("data", data => {
+    request = data.toString();
+    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  }));
+  const env = { HTTPS_PROXY: `http://${proxy.host}:${proxy.port}`, NO_PROXY: "example.com:443" };
+  assert.strictEqual(proxyForUrl("https://example.com", env), null);
+  const url = "https://example.com:8443/asset";
+  assert.strictEqual(proxyForUrl(url, { ...env, NO_PROXY: "example.com" }), null);
+  assert.deepStrictEqual(proxyForUrl(url, env), proxy);
+  await assert.rejects(requestBuffer(url, { env, timeoutMs: 1000 }), /CONNECT rejected/);
+  assert.strictEqual(request, buildConnectRequest("example.com", 8443));
+});
+
+test("redirects reject malformed and non-HTTPS locations before following them", async () => {
+  for (const [location, error] of [["https://[", /Invalid URL/i], ["http://example.com/asset", /redirect requires HTTPS/]]) {
+    const calls = [];
+    const url = "https://example.com/start";
+    const get = fakeGet(requestUrl => {
+      calls.push(requestUrl);
+      return { statusCode: 302, headers: { location } };
+    });
+    await assert.rejects(requestBuffer(url, { env: {}, get }), error);
+    assert.deepStrictEqual(calls, [url]);
+  }
+});
+
+function installFixture(t) {
+  const root = tempDirectory(t);
+  const asset = "codex-browser-bridge.exe";
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(binDir);
+  const manifest = path.join(root, "checksums.json");
+  fs.writeFileSync(manifest, JSON.stringify({ files: { [asset]: binaryHash } }));
+  const options = { platform: "win32", arch: "x64", env: {}, packageRoot: root, binDir, log() {}, requestBuffer: async () => binary };
+  return { options, manifest, target: path.join(binDir, asset) };
+}
+
+test("an embedded manifest is authoritative and conflicting remote hashes fail before the binary download", async (t) => {
+  const { options, manifest } = installFixture(t);
+  const asset = "codex-browser-bridge.exe";
+  const hashes = `${binaryHash} *${asset}\n${hash} *${asset}`;
+  const calls = [];
+  options.requestBuffer = async url => { calls.push(url); return Buffer.from(hashes); };
+  fs.writeFileSync(manifest, JSON.stringify({ files: {} }));
+  await assert.rejects(install(options), /checksum not found for codex-browser-bridge\.exe in checksums\.json/);
+  assert.deepStrictEqual(calls, []);
+  fs.unlinkSync(manifest);
+  await assert.rejects(install(options), /conflicting checksums for codex-browser-bridge\.exe/);
+  assert.strictEqual(calls.length, 1);
+  assert.ok(calls[0].endsWith("/checksums.txt"));
+  assert.strictEqual(findChecksum(`${binaryHash} *${asset}\n${binaryHash.toUpperCase()}  ${asset}`, asset).hash, binaryHash);
+});
+
+for (const failure of ["writeFileSync", "renameSync"]) {
+  test(`install preserves the old binary and removes the temp file on ${failure} failure`, async (t) => {
+    const { options, target } = installFixture(t);
+    fs.writeFileSync(target, "previous binary");
+    const write = fs.writeFileSync;
+    t.mock.method(fs, failure, file => {
+      if (failure === "writeFileSync") write(file, "partial");
+      throw new Error("simulated I/O failure");
+    });
+    await assert.rejects(install(options), /simulated I\/O failure/);
+    assert.strictEqual(fs.readFileSync(target, "utf8"), "previous binary");
+    assert.deepStrictEqual(fs.readdirSync(options.binDir), [path.basename(target)]);
+  });
+}
+
+test("install replaces a target symlink and preserves its destination", async (t) => {
+  const { options, target } = installFixture(t);
+  const destination = path.join(options.packageRoot, "existing-file");
+  fs.writeFileSync(destination, "untouched");
+  try { fs.symlinkSync(destination, target, "file"); } catch (err) {
+    if (process.platform === "win32" && err.code === "EPERM") return t.skip("Windows file symlink privilege unavailable");
+    throw err;
+  }
+  await install(options);
+  assert.ok(fs.lstatSync(target).isFile());
+  assert.deepStrictEqual(fs.readFileSync(target), binary);
+  assert.strictEqual(fs.readFileSync(destination, "utf8"), "untouched");
+});
+
+function wrapperFixture(t) {
+  const root = tempDirectory(t);
+  const bin = path.join(root, "bin");
+  const wrapper = path.join(bin, "codex-browser-bridge.js");
+  fs.mkdirSync(bin);
+  fs.mkdirSync(path.join(root, "scripts"));
+  fs.copyFileSync(require.resolve("../package.json"), path.join(root, "package.json"));
+  fs.copyFileSync(require.resolve("./install"), path.join(root, "scripts", "install.js"));
+  fs.copyFileSync(require.resolve("../bin/codex-browser-bridge.js"), wrapper);
+  const native = path.join(bin, process.platform === "win32" ? "codex-browser-bridge.exe" : "codex-browser-bridge");
+  if (process.platform === "win32") fs.copyFileSync(process.execPath, native);
+  else fs.symlinkSync(process.execPath, native);
+  return wrapper;
+}
+
+test("wrapper preserves argv and the child's exit code", { skip: unsupportedLibc }, t => {
+  const args = [wrapperFixture(t), "-e", "console.log(process.argv[1]); process.exitCode = 7", "argument with spaces"];
+  const result = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 5000 });
+  assert.strictEqual(result.status, 7, result.stderr);
+  assert.strictEqual(result.stdout.trim(), "argument with spaces");
+});
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`wrapper forwards ${signal} and exits with the child's signal`, {
+    skip: process.platform === "win32" ? "requires POSIX signal delivery" : unsupportedLibc, timeout: 10000,
+  }, async t => {
+    const wrapper = wrapperFixture(t);
+    const received = path.join(path.dirname(wrapper), "received");
+    const program = `
+      process.once('${signal}', () => {
+        require('fs').writeFileSync(process.argv[1], '${signal}');
+        process.kill(process.pid, '${signal}');
+      });
+      setTimeout(() => process.exit(99), 3000);
+      console.log('ready');`;
+    const child = spawn(process.execPath, [wrapper, "-e", program, received], { timeout: 5000, killSignal: "SIGKILL" });
+    child.stdout.once("data", () => child.kill(signal));
+    assert.deepStrictEqual(await once(child, "close"), [null, signal]);
+    assert.strictEqual(fs.readFileSync(received, "utf8"), signal);
+  });
+}

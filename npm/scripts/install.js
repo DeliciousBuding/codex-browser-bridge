@@ -31,12 +31,15 @@ function proxyForUrl(urlStr, env = process.env) {
   const noProxy = env.NO_PROXY || env.no_proxy;
   if (noProxy) {
     const host = parsed.hostname.toLowerCase();
+    const port = Number(parsed.port) || 443;
     const entries = noProxy
       .split(",")
       .map((entry) => entry.trim().toLowerCase())
       .filter(Boolean);
     for (const entry of entries) {
-      const candidate = entry.replace(/^\./, "").replace(/:\d+$/, "");
+      const portSuffix = /:(\d+)$/.exec(entry);
+      if (portSuffix && Number(portSuffix[1]) !== port) continue;
+      const candidate = (portSuffix ? entry.slice(0, portSuffix.index) : entry).replace(/^\./, "");
       if (entry === "*" || host === candidate || host.endsWith(`.${candidate}`)) {
         return null;
       }
@@ -76,6 +79,9 @@ function connectTunnel(proxy, host, port, timeoutMs) {
     };
     socket.setTimeout(timeoutMs, () => fail(new Error(`timeout connecting to proxy ${proxy.host}:${proxy.port}`)));
     socket.once("error", fail);
+    const onClose = () => fail(new Error("proxy closed connection before CONNECT response completed"));
+    socket.once("end", onClose);
+    socket.once("close", onClose);
     socket.once("connect", () => {
       socket.write(buildConnectRequest(host, port));
     });
@@ -97,6 +103,8 @@ function connectTunnel(proxy, host, port, timeoutMs) {
       }
       if (settled) return;
       settled = true;
+      socket.removeListener("end", onClose);
+      socket.removeListener("close", onClose);
       resolve({ socket, leftover: Buffer.from(buffer.slice(headerEnd + 4), "latin1") });
     };
     socket.on("data", onData);
@@ -124,7 +132,18 @@ function requestBuffer(url, options = {}) {
           fail(new Error(`too many redirects: ${url}`));
           return;
         }
-        requestBuffer(new URL(res.headers.location, url).toString(), {
+        let redirect;
+        try {
+          redirect = new URL(res.headers.location, url);
+        } catch (err) {
+          fail(err);
+          return;
+        }
+        if (redirect.protocol !== "https:") {
+          fail(new Error(`redirect requires HTTPS, got ${redirect.protocol}`));
+          return;
+        }
+        requestBuffer(redirect.href, {
           env,
           get,
           maxBytes,
@@ -178,14 +197,15 @@ function requestBuffer(url, options = {}) {
       return;
     }
     const parsed = new URL(url);
-    connectTunnel(proxy, parsed.hostname, 443, timeoutMs)
+    const port = Number(parsed.port) || 443;
+    connectTunnel(proxy, parsed.hostname, port, timeoutMs)
       .then(({ socket, leftover }) => {
         if (leftover.length > 0) socket.unshift(leftover);
         const tlsSocket = tls.connect({ socket, servername: parsed.hostname });
         const req = https.request(
           {
             host: parsed.hostname,
-            port: 443,
+            port,
             path: `${parsed.pathname}${parsed.search}`,
             headers,
             timeout: timeoutMs,
@@ -218,18 +238,27 @@ function parseChecksumLine(line) {
 }
 
 function findChecksum(text, asset) {
-  return text
-    .split(/\r?\n/)
-    .map(parseChecksumLine)
-    .find((entry) => entry && entry.file === asset);
+  let checksum;
+  for (const line of text.split(/\r?\n/)) {
+    const entry = parseChecksumLine(line);
+    if (!entry || entry.file !== asset) continue;
+    if (checksum && checksum.hash !== entry.hash) throw new Error(`conflicting checksums for ${asset}`);
+    checksum = entry;
+  }
+  return checksum;
 }
 
 function embeddedChecksum(asset, root = packageRoot) {
   const file = path.join(root, "checksums.json");
-  if (!fs.existsSync(file)) return null;
-  const checksums = JSON.parse(fs.readFileSync(file, "utf8"));
+  let checksums;
+  try {
+    checksums = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
   if (!checksums || !checksums.files || typeof checksums.files[asset] !== "string") {
-    return null;
+    throw new Error(`checksum not found for ${asset} in checksums.json`);
   }
   return {
     hash: checksums.files[asset].toLowerCase(),
@@ -362,19 +391,27 @@ async function install(options = {}) {
   // Install
   fs.mkdirSync(outDir, { recursive: true });
   const target = path.join(outDir, executable);
-  fs.writeFileSync(target, binary);
-  if (platform === "linux" || platform === "darwin") fs.chmodSync(target, 0o755);
+  const tmp = path.join(outDir, `.${executable}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const fd = fs.openSync(tmp, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, binary);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (platform === "linux" || platform === "darwin") fs.chmodSync(tmp, 0o755);
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
   log(`Installed: ${target}`);
   logInstallHints(root, log, target, platform);
   return { target, asset, tag, repo };
 }
 
-async function main() {
-  await install();
-}
-
 if (require.main === module) {
-  main().catch((err) => {
+  install().catch((err) => {
     console.error(`install failed: ${err.message}`);
     process.exit(1);
   });
