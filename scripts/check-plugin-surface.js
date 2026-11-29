@@ -172,7 +172,9 @@ const examplesRoot = path.join(root, "examples");
 for (const filename of fs.readdirSync(examplesRoot).filter((name) => name.endsWith(".json"))) {
   const config = readJson(path.join("examples", filename));
   const openCode = filename === "opencode.json";
-  const servers = openCode ? config.mcp : filename === "vscode.json" ? config.servers : config.mcpServers;
+  const vsCode = filename === "vscode.json";
+  const servers = openCode ? config.mcp : vsCode ? config.servers : config.mcpServers;
+  const implicitStdio = ["antigravity.json", "native-browser.json", "native-computer-use.json"].includes(filename);
   const names = filename === "native-browser.json" ? ["codex-browser"]
     : filename === "native-computer-use.json" ? ["codex-computer"] : Object.keys(expectedServers);
   if (Object.keys(servers || {}).length !== names.length) failures.push(`examples/${filename}: unexpected server count`);
@@ -183,6 +185,13 @@ for (const filename of fs.readdirSync(examplesRoot).filter((name) => name.endsWi
       : typeof server.command !== "string" || !Array.isArray(server.args))) {
       failures.push(`${label}: invalid command configuration`);
       continue;
+    }
+    const type = openCode ? "local" : "stdio";
+    if ((server.type !== undefined || openCode || vsCode) && server.type !== type) {
+      failures.push(`${label}: type must be ${type}`);
+    }
+    if ((server.transport !== undefined || (!openCode && !vsCode && !implicitStdio)) && server.transport !== "stdio") {
+      failures.push(`${label}: transport must be stdio`);
     }
     const [command, ...args] = openCode ? server.command : [server.command, ...server.args];
     if (command === "npx") {

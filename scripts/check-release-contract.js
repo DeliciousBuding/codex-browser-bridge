@@ -42,12 +42,15 @@ function actionStep(job, action) {
   )) || "";
 }
 
+function stepRun(step) {
+  const run = step.split(/^(?:        )?run: /m)[1] || "";
+  const block = /^[|>][+-]? *(?:#.*)?\n/.exec(run);
+  if (block) return run.slice(block[0].length).split(/^ {0,8}\S/m)[0];
+  return run.split("\n")[0];
+}
+
 function runSteps(job) {
-  return steps(job).map(step => {
-    const run = step.split(/^(?:        )?run: /m)[1] || "";
-    if (run.startsWith("|\n")) return run.slice(2).split(/^ {0,8}\S/m)[0];
-    return run.split("\n")[0];
-  });
+  return steps(job).map(stepRun);
 }
 
 function commandStep(job, command) {
@@ -62,6 +65,14 @@ function requireNeeds(job, required, label) {
 const release = readWorkflow("release.yml", ["validate-release", "supply-chain", "test", "test-lib", "test-macos", "release", "publish-npm"]);
 const ci = readWorkflow("ci.yml", ["lint", "rust", "build-windows", "test-lib", "macos", "npm"]);
 readWorkflow("supply-chain.yml", ["cargo-deny"]);
+for (const [name, job] of Object.entries(ci.jobs)) {
+  for (const step of steps(job)) {
+    const command = stepRun(step).match(/^\s*(cargo (?:test --locked|llvm-cov))\b/m);
+    if (command && !/^(?:        )?timeout-minutes: [1-9]\d* *(?:#.*)?$/m.test(step)) {
+      fail(`ci.yml: ${name}: ${command[1]} needs a positive step timeout-minutes`);
+    }
+  }
+}
 const validate = release.jobs["validate-release"];
 const stage = release.jobs.release;
 const publish = release.jobs["publish-npm"];

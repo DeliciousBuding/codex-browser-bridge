@@ -7,7 +7,7 @@
     "codex-browser-bridge": "bin/codex-browser-bridge.js"
   },
   "scripts": {
-    "test": "node scripts/install.test.js",
+    "test": "node --test scripts/install.test.js ../scripts/check-contracts.test.js",
     "check:package": "node scripts/check-package.js",
     "prepack": "node scripts/prepare-package.js",
     "postpack": "node scripts/clean-package.js",

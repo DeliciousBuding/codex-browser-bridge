@@ -47,10 +47,29 @@ fn python_executable() -> &'static str {
 
 struct Fixture {
     root: tempfile::TempDir,
+    #[cfg(windows)]
+    _slot: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+fn fixture_slot() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    // Each fixture starts an adapter and two Python processes. Bound parallel
+    // launches so Windows process startup doesn't exhaust the MCP test deadlines.
+    static SLOTS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    SLOTS[NEXT.fetch_add(1, Ordering::Relaxed) % SLOTS.len()]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Fixture {
     fn new() -> Self {
+        #[cfg(windows)]
+        let slot = fixture_slot();
         let root = tempfile::tempdir().unwrap();
         let python = python_executable();
         std::fs::copy(
@@ -98,7 +117,11 @@ impl Fixture {
             "disabled_tools":["js_reset"]
         }}});
         std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
-        Self { root }
+        Self {
+            root,
+            #[cfg(windows)]
+            _slot: slot,
+        }
     }
 
     fn command(&self) -> Command {
@@ -608,6 +631,89 @@ fn native_cli_batch_preserves_structured_rpc_errors_and_stops() {
 }
 
 #[test]
+fn native_batch_accepts_initial_bom_and_stops_on_idle_input_error() {
+    let fixture = Fixture::new();
+    let output = run_output(
+        fixture.command().arg("batch"),
+        b"\xef\xbb\xbf{\"name\":\"js\"}\n\xef\xbb\xbf{}\n",
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid batch JSON at line 2"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["content"][0]["text"], "synthetic response");
+    let frames = fixture.frames();
+    assert_eq!(
+        frames.last().unwrap()["params"]["arguments"]["hook_event_name"],
+        "Stop"
+    );
+    assert!(!frames
+        .iter()
+        .any(|row| row["method"] == "notifications/cancelled"));
+    fixture.assert_processes_exited();
+}
+
+#[cfg(windows)]
+#[test]
+fn hidden_worker_has_its_own_console_and_bridge_handles_ctrl_break() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    // Run the sender in a private hidden console. CTRL_BREAK is addressed only
+    // to its bridge process group, never to the test runner or its terminal.
+    std::fs::write(root.join("native_mcp.py"), r#"
+import ctypes, json, os, sys
+pids = (ctypes.c_uint32 * 32)()
+count = ctypes.windll.kernel32.GetConsoleProcessList(pids, len(pids))
+private = count == 1 and pids[0] == os.getpid()
+for line in sys.stdin:
+    row = json.loads(line)
+    with open('frames.jsonl', 'a') as log:
+        log.write(line)
+    if 'id' in row:
+        result = {'protocolVersion':'2025-06-18'} if row['method'] == 'initialize' else {'privateConsole':private}
+        print(json.dumps({'id':row['id'], 'result':result}), flush=True)
+"#).unwrap();
+    let driver = r#"
+import json, signal, subprocess, sys
+with subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                      creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as bridge:
+    try:
+        bridge.stdin.write('{"name":"js"}\n')
+        bridge.stdin.flush()
+        assert json.loads(bridge.stdout.readline())['privateConsole']
+        bridge.send_signal(signal.CTRL_BREAK_EVENT)
+        assert bridge.wait(timeout=12) == 1
+    finally:
+        if bridge.poll() is None:
+            bridge.kill()
+"#;
+    let mut command = Command::new(python_executable());
+    command
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args([
+            "-c",
+            driver,
+            env!("CARGO_BIN_EXE_codex-browser-bridge"),
+            "--surface",
+            "computer",
+            "--native-config",
+        ])
+        .arg(root.join("config.json"))
+        .arg("batch");
+    let output = run_output(&mut command, b"");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fixture.frames().last().unwrap()["params"]["arguments"]["hook_event_name"],
+        "Interrupt"
+    );
+}
+
+#[test]
 fn native_cli_checks_initialize_protocol_before_sending_initialized() {
     for (version, supported) in [
         ("2024-11-05", true),
@@ -985,6 +1091,97 @@ fn malformed_codex_config_toml_redacts_source_line() {
 }
 
 #[test]
+fn discovery_requires_a_home_or_explicit_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let config_dir = profile.join(".codex");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let row = "[mcp_servers.node_repl]\ncommand='worker'\n";
+    std::fs::write(config_dir.join("config.toml"), row).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"));
+    command
+        .args(["--mode", "discover"])
+        .current_dir(&profile)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE");
+    for codex_home in [Some(""), Some(" \t"), None] {
+        if let Some(value) = codex_home {
+            command.env("CODEX_HOME", value);
+        } else {
+            command.env_remove("CODEX_HOME");
+        }
+        let output = run_output(&mut command, b"");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot locate Codex home"));
+    }
+    let read_source = |command: &mut Command| {
+        let output = run_output(command, b"");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["config_source"]["path"].clone()
+    };
+    assert_eq!(
+        read_source(command.env("CODEX_HOME", ".codex")),
+        json!(config_dir.join("config.toml"))
+    );
+    command.env("CODEX_HOME", " ").env("HOME", &profile);
+    #[cfg(unix)]
+    command.env("USERPROFILE", dir.path());
+    #[cfg(windows)]
+    command.env("USERPROFILE", " ");
+    assert_eq!(
+        read_source(&mut command),
+        json!(config_dir.join("config.toml"))
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        read_source(command.env("USERPROFILE", &profile).env("HOME", dir.path())),
+        json!(config_dir.join("config.toml"))
+    );
+    let explicit = dir.path().join("explicit.json");
+    std::fs::write(
+        &explicit,
+        r#"{"mcpServers":{"node_repl":{"command":"worker"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_source(
+            command
+                .env_remove("HOME")
+                .env_remove("USERPROFILE")
+                .arg("--native-config")
+                .arg(&explicit)
+        ),
+        json!(explicit)
+    );
+}
+
+#[test]
+fn toml_discovery_rejects_nonfinite_timeouts() {
+    let dir = tempfile::tempdir().unwrap();
+    for field in ["startup_timeout_sec", "tool_timeout_sec"] {
+        for value in ["nan", "inf", "-inf"] {
+            std::fs::write(
+                dir.path().join("config.toml"),
+                format!("[mcp_servers.node_repl]\ncommand='worker'\n{field}={value}\n"),
+            )
+            .unwrap();
+            let output = run_output(
+                Command::new(env!("CARGO_BIN_EXE_codex-browser-bridge"))
+                    .args(["--mode", "discover"])
+                    .env("CODEX_HOME", dir.path()),
+                b"",
+            );
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(field));
+        }
+    }
+}
+
+#[test]
 fn native_surfaces_ignore_invalid_browser_toml_in_cwd() {
     let fixture = Fixture::new();
     std::fs::write(
@@ -1232,5 +1429,136 @@ fn native_cli_batch_can_end_one_of_two_explicit_turns() {
             ("turn_ended", "b")
         ]
     );
+    fixture.assert_processes_exited();
+}
+
+#[test]
+fn native_cli_broken_stdout_runs_interrupt_cleanup_and_reaps_the_worker() {
+    let fixture = Fixture::new();
+    let log = fixture.root.path().join("stderr.log");
+    let mut child = fixture
+        .command()
+        .arg("batch")
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take().unwrap());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"name\":\"js\"}\n")
+        .unwrap();
+    let status = wait(&mut child, Duration::from_secs(15));
+    let diagnostic = std::fs::read_to_string(log).unwrap();
+    assert_eq!(status.code(), Some(1), "{diagnostic}");
+    let frames = fixture.frames();
+    let calls: Vec<_> = frames
+        .iter()
+        .filter(|row| row["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2, "{diagnostic}");
+    assert_eq!(calls[0]["params"]["name"], "js");
+    assert_eq!(calls[1]["params"]["name"], "turn_ended");
+    assert_eq!(
+        calls[1]["params"]["arguments"]["hook_event_name"],
+        "Interrupt"
+    );
+    assert_eq!(
+        calls[0]["params"]["_meta"]["x-codex-turn-metadata"],
+        calls[1]["params"]["_meta"]["x-codex-turn-metadata"]
+    );
+    fixture.assert_processes_exited();
+}
+
+#[test]
+fn native_mcp_replies_to_forwarded_worker_ping_when_host_closes_stdin() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.root.path().join("native_mcp.py"),
+        r#"
+import json, pathlib, sys
+print(json.dumps({"id":"probe","method":"ping"}), flush=True)
+pathlib.Path("frames.jsonl").write_text(sys.stdin.read())
+"#,
+    )
+    .unwrap();
+    let mut child = fixture.command().spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"id":"probe","method":"ping"})
+    );
+    drop(child.stdin.take());
+    assert!(wait(&mut child, Duration::from_secs(15)).success());
+    assert_eq!(
+        fixture.frames(),
+        [json!({"jsonrpc":"2.0","id":"probe","result":{}})]
+    );
+}
+
+#[test]
+fn native_cli_malformed_is_error_exits_nonzero_and_interrupts_the_turn() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.root.path().join("native_mcp.py"),
+        r#"
+import json, sys
+for line in sys.stdin:
+    row = json.loads(line)
+    with open("frames.jsonl", "a") as log:
+        log.write(line)
+    if "id" not in row:
+        continue
+    if row["method"] == "initialize":
+        result = {"protocolVersion":"2025-06-18"}
+    elif row["params"]["name"] == "js":
+        result = {"isError":"true"}
+    else:
+        result = {}
+    print(json.dumps({"id":row["id"],"result":result}), flush=True)
+"#,
+    )
+    .unwrap();
+    let output = run_output(fixture.command().args(["call", "js", "{}"]), b"");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("isError must be a boolean"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"isError":"true"})
+    );
+    assert_eq!(
+        fixture.frames().last().unwrap()["params"]["arguments"]["hook_event_name"],
+        "Interrupt"
+    );
+}
+
+#[test]
+fn native_cli_tools_exits_cleanly_when_catalog_output_pipe_is_closed() {
+    let fixture = Fixture::new();
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let mut child = fixture
+        .command()
+        .arg("tools")
+        .stdout(write)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(wait(&mut child, Duration::from_secs(15)).code(), Some(1));
+    assert!(fixture
+        .frames()
+        .iter()
+        .any(|row| row["method"] == "tools/list"));
+    assert!(fixture.root.path().join("stdin-eof").exists());
     fixture.assert_processes_exited();
 }

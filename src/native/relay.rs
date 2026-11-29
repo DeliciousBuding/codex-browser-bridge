@@ -1,10 +1,10 @@
 use super::{
     launch::{Launch, ToolPolicy},
-    transport::{finish, shutdown_signal, JsonTransport, OwnedProcess, END_TIMEOUT},
+    transport::{finish, shutdown_signal, FrameTag, JsonTransport, OwnedProcess, END_TIMEOUT},
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ pub(super) const MAX_ACTIVE_REQUESTS: usize = 1024;
 const MAX_OPEN_TURNS: usize = 64;
 const EOF_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[derive(PartialEq, Eq, Clone)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
 struct TurnKey {
     session: String,
     turn: String,
@@ -31,10 +31,10 @@ struct Execution {
     id: Uuid,
     key: TurnKey,
     meta: Value,
+    unconfirmed_end: bool,
 }
 
 pub(super) struct Ending {
-    key: Option<TurnKey>,
     execution_id: Option<Uuid>,
 }
 
@@ -42,6 +42,8 @@ pub(super) struct TurnTracker {
     default: TurnKey,
     // The back is the implicit context for subsequent calls.
     open: VecDeque<Execution>,
+    // Later queued calls inherit the projected context, but only dispatched js needs cleanup.
+    queued_js: VecDeque<Execution>,
 }
 
 impl TurnTracker {
@@ -52,6 +54,7 @@ impl TurnTracker {
                 turn: Uuid::new_v4().to_string(),
             },
             open: VecDeque::new(),
+            queued_js: VecDeque::new(),
         }
     }
 
@@ -60,21 +63,40 @@ impl TurnTracker {
         session: Option<&str>,
         turn: Option<&str>,
     ) -> Result<Option<&Execution>> {
+        let mut newest_first = self.queued_js.iter().rev().chain(self.open.iter().rev());
         if session.is_none() && turn.is_none() {
-            return Ok(self.open.back());
+            return Ok(newest_first.next());
         }
-        let mut matches = self.open.iter().filter(|execution| {
+        let mut matches = newest_first.filter(|execution| {
             session.is_none_or(|s| s == execution.key.session)
                 && turn.is_none_or(|t| t == execution.key.turn)
         });
         let target = matches.next();
-        if matches.next().is_some() {
+        if target.is_some_and(|first| matches.any(|other| other.key != first.key)) {
             bail!("turn_ended arguments match multiple open turns");
         }
         Ok(target)
     }
 
     pub(super) fn prepare_call_meta(
+        &mut self,
+        params: &mut Value,
+        name: &str,
+    ) -> Result<Option<Ending>> {
+        let ending = self.prepare_queued_call_meta(params, name)?;
+        if name == "js" {
+            self.dispatch_js();
+        }
+        Ok(ending)
+    }
+
+    fn dispatch_js(&mut self) {
+        let execution = self.queued_js.pop_front().expect("queued js execution");
+        self.open.retain(|other| other.key != execution.key);
+        self.open.push_back(execution);
+    }
+
+    fn prepare_queued_call_meta(
         &mut self,
         params: &mut Value,
         name: &str,
@@ -91,7 +113,6 @@ impl TurnTracker {
         };
         let session = argument_id("session_id")?;
         let turn = argument_id("turn_id")?;
-        let target = self.matching_turn(session.as_deref(), turn.as_deref())?;
         let meta = params
             .entry("_meta")
             .or_insert_with(|| json!({}))
@@ -102,26 +123,45 @@ impl TurnTracker {
                 nonempty_string(value, key)?;
             }
         }
-        let raw_context = meta.entry("x-codex-turn-metadata").or_insert_with(|| {
-            target
-                .map(|e| e.meta["x-codex-turn-metadata"].clone())
-                .unwrap_or_else(|| {
-                    json!({
-                        "session_id":session.as_ref().unwrap_or(&self.default.session),
-                        "turn_id":turn.as_ref().unwrap_or(&self.default.turn)
-                    })
-                })
-        });
-        let context = parse_context(raw_context)?;
-        if session.is_some() || turn.is_some() {
-            let expected_session = target.map(|e| &e.key.session).or(session.as_ref());
-            let expected_turn = target.map(|e| &e.key.turn).or(turn.as_ref());
-            if expected_session.is_some_and(|s| context["session_id"] != s.as_str())
-                || expected_turn.is_some_and(|t| context["turn_id"] != t.as_str())
+        let explicit = meta
+            .get("x-codex-turn-metadata")
+            .map(parse_context)
+            .transpose()?;
+        if let Some(context) = &explicit {
+            if session
+                .as_ref()
+                .is_some_and(|s| context["session_id"] != s.as_str())
+                || turn
+                    .as_ref()
+                    .is_some_and(|t| context["turn_id"] != t.as_str())
             {
                 bail!("turn_ended arguments conflict with native turn metadata");
             }
         }
+        let target = self.matching_turn(
+            session
+                .as_deref()
+                .or_else(|| explicit.as_ref()?["session_id"].as_str()),
+            turn.as_deref()
+                .or_else(|| explicit.as_ref()?["turn_id"].as_str()),
+        )?;
+        let execution_id = target.map(|e| e.id);
+        let context = match explicit {
+            Some(context) => context,
+            None => {
+                let raw = target
+                    .map(|e| e.meta["x-codex-turn-metadata"].clone())
+                    .unwrap_or_else(|| {
+                        json!({
+                            "session_id": session.as_ref().unwrap_or(&self.default.session),
+                            "turn_id": turn.as_ref().unwrap_or(&self.default.turn)
+                        })
+                    });
+                let context = parse_context(&raw)?;
+                meta.insert("x-codex-turn-metadata".into(), raw);
+                context
+            }
+        };
         meta.entry("callId")
             .or_insert_with(|| json!(Uuid::new_v4().to_string()));
         meta.entry("sessionId")
@@ -134,15 +174,24 @@ impl TurnTracker {
         });
         if name == "js" {
             let key = TurnKey::from_context(&context).expect("validated turn key");
-            if let Some(index) = self.open.iter().position(|e| e.key == key) {
-                self.open.remove(index);
-            } else if self.open.len() >= MAX_OPEN_TURNS {
+            if execution_id.is_none()
+                && self.open.len() + self.queued_js.len() >= MAX_OPEN_TURNS
+                && self
+                    .open
+                    .iter()
+                    .chain(&self.queued_js)
+                    .map(|e| &e.key)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    >= MAX_OPEN_TURNS
+            {
                 bail!("native open turn limit of {MAX_OPEN_TURNS} exceeded");
             }
-            self.open.push_back(Execution {
+            self.queued_js.push_back(Execution {
                 id: Uuid::new_v4(),
                 key,
                 meta: Value::Object(meta.clone()),
+                unconfirmed_end: false,
             });
         }
         if name != "turn_ended" {
@@ -158,13 +207,7 @@ impl TurnTracker {
         for key in ["session_id", "turn_id"] {
             args.entry(key).or_insert_with(|| context[key].clone());
         }
-        let key = TurnKey::from_context(&params["arguments"]);
-        let execution_id = self
-            .open
-            .iter()
-            .find(|e| Some(&e.key) == key.as_ref())
-            .map(|execution| execution.id);
-        Ok(Some(Ending { key, execution_id }))
+        Ok(Some(Ending { execution_id }))
     }
 
     pub(super) fn confirm(&mut self, ending: &Ending, result: &Value) {
@@ -178,22 +221,27 @@ impl TurnTracker {
             .position(|execution| Some(execution.id) == ending.execution_id)
         {
             let ended = self.open.remove(index).unwrap();
-            if ended.key == self.default {
+            if ended.key == self.default && !self.queued_js.iter().any(|e| e.key == ended.key) {
                 self.default.turn = Uuid::new_v4().to_string();
             }
         }
     }
 
     pub(super) fn skip_unanswered(&mut self, ending: &Ending) {
-        self.open.retain(|e| Some(&e.key) != ending.key.as_ref());
+        if let Some(id) = ending.execution_id {
+            self.open.retain(|e| e.id != id);
+        }
     }
     pub(super) fn cleanup_contexts(self) -> impl Iterator<Item = Value> {
-        self.open.into_iter().map(|execution| execution.meta)
+        self.open
+            .into_iter()
+            .filter(|e| !e.unconfirmed_end)
+            .map(|execution| execution.meta)
     }
 }
 
 fn is_successful_turn_end_response(result: &Value) -> bool {
-    result.is_object() && result["isError"] != true
+    result.is_object() && matches!(result.get("isError"), None | Some(Value::Bool(false)))
 }
 
 fn nonempty_string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -214,6 +262,7 @@ fn cleanup_metadata(mut meta: Value) -> Value {
 pub(super) async fn cleanup_session<R, W>(
     native: &mut JsonTransport<R, W>,
     write_failed: bool,
+    reverse_replies: impl IntoIterator<Item = Value>,
     active: impl IntoIterator<Item = Value>,
     contexts: impl IntoIterator<Item = Value>,
     tools: &ToolPolicy,
@@ -227,6 +276,9 @@ where
     let cleanup = async {
         if stream_dirty {
             bail!("native byte stream may be incomplete; cleanup requires process termination");
+        }
+        for reply in reverse_replies {
+            native.send(reply).await?;
         }
         for id in active {
             native
@@ -286,29 +338,8 @@ where
                         hook_error =
                             Err(anyhow::anyhow!("native cleanup failed: {}", row["error"]));
                         break;
-                    } else if row["method"] == "ping" && row.get("id").is_some() {
-                        native
-                            .send(json!({"jsonrpc":"2.0","id":row["id"],"result":{}}))
-                            .await?;
-                    } else if row["method"] == "elicitation/create" && row.get("id").is_some() {
-                        native
-                            .send(json!({
-                                "jsonrpc": "2.0",
-                                "id": row["id"],
-                                "result": {"action": "cancel"}
-                            }))
-                            .await?;
-                    } else if row.get("method").is_some() && row.get("id").is_some() {
-                        native
-                            .send(json!({
-                                "jsonrpc": "2.0",
-                                "id": row["id"],
-                                "error": {
-                                    "code": -32603,
-                                    "message": "client ended before native request could be presented"
-                                }
-                            }))
-                            .await?;
+                    } else if let Some(reply) = noninteractive_reply(&row, CLIENT_ENDED) {
+                        native.send(reply).await?;
                     }
                 }
             }
@@ -324,6 +355,18 @@ where
         .context("native transport close timed out")
         .and_then(|r| r);
     finish(cleanup, closed).context("native cleanup was not confirmed")
+}
+
+const CLIENT_ENDED: &str = "client ended before native request could be presented";
+
+pub(super) fn noninteractive_reply(row: &Value, unavailable: &str) -> Option<Value> {
+    let method = row.get("method")?;
+    let id = row.get("id")?;
+    Some(match method.as_str() {
+        Some("ping") => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+        Some("elicitation/create") => json!({"jsonrpc":"2.0","id":id,"result":{"action":"cancel"}}),
+        _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":unavailable}}),
+    })
 }
 
 /// Relay native MCP frames without normalizing schemas or native extensions.
@@ -353,39 +396,126 @@ pub(super) fn is_missing_cleanup_tool(error: &Value) -> bool {
     let Some((before, after)) = message.split_once("turn_ended") else {
         return false;
     };
-    let separator = |c: char| c.is_ascii_whitespace() || matches!(c, ':' | '\'' | '"' | '`' | '.');
-    if after.starts_with(|c: char| !separator(c)) || before.ends_with(|c: char| !separator(c)) {
+    let separator = |c: char| c.is_ascii_whitespace() || matches!(c, ':' | '\'' | '"' | '`');
+    let prefix_separator = |c| c == '.' || separator(c);
+    let after = match after.strip_prefix('.') {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest,
+        _ => after,
+    };
+    if after.starts_with(|c: char| !separator(c))
+        || before.ends_with(|c: char| !prefix_separator(c))
+    {
         return false;
     }
-    let before = before.trim_end_matches(separator);
+    let before = before.trim_end_matches(prefix_separator);
     let after = after.trim_start_matches(separator);
+    let ends_with_phrase = |phrase: &str| {
+        before
+            .strip_suffix(phrase)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(prefix_separator))
+    };
     [
         "unknown tool",
         "no such tool",
         "tool not found",
         "method not found",
     ]
-    .iter()
-    .any(|phrase| before.ends_with(phrase))
-        || after == "not found"
-        || after == "was not found"
+    .into_iter()
+    .any(ends_with_phrase)
+        || ((before.is_empty() || ends_with_phrase("tool"))
+            && matches!(after, "not found" | "was not found"))
 }
 
 enum RequestKind {
     Initialize,
     Catalog,
-    ToolCall { ending: Option<Ending> },
+    ToolCall { js: bool, ending: Option<Ending> },
     Other,
 }
 struct PendingRequest {
     id: Value,
     kind: RequestKind,
-    cancelled: bool,
+    dispatched: bool,
 }
 
-type Pending = BTreeMap<String, PendingRequest>;
+#[derive(Default)]
+pub(super) struct Pending {
+    active: BTreeMap<String, PendingRequest>,
+    // Cancellation releases an active slot. A worker may never send a final response.
+    retired: VecDeque<PendingRequest>,
+    catalog_evicted: bool,
+    tool_evicted: bool,
+    ending_evicted: bool,
+}
 
-enum Destination {
+impl Pending {
+    fn dispatch(&mut self, id: &str, turns: &mut TurnTracker) {
+        let request = self.active.get_mut(id).expect("queued request");
+        request.dispatched = true;
+        if matches!(request.kind, RequestKind::ToolCall { js: true, .. }) {
+            turns.dispatch_js();
+        }
+    }
+
+    fn retire(&mut self, id: &str, turns: &mut TurnTracker) {
+        if self
+            .active
+            .get(id)
+            .is_some_and(|r| !r.dispatched || matches!(r.kind, RequestKind::Initialize))
+        {
+            return;
+        }
+        let Some(request) = self.active.remove(id) else {
+            return;
+        };
+        if !matches!(
+            request.kind,
+            RequestKind::Catalog | RequestKind::ToolCall { .. }
+        ) {
+            return;
+        }
+        if self.retired.len() == MAX_ACTIVE_REQUESTS {
+            match self.retired.pop_front().unwrap().kind {
+                RequestKind::Catalog => self.catalog_evicted = true,
+                RequestKind::ToolCall { ending, .. } => {
+                    self.tool_evicted = true;
+                    if let Some(ending) = ending {
+                        self.ending_evicted = true;
+                        if let Some(e) = turns
+                            .open
+                            .iter_mut()
+                            .find(|e| Some(e.id) == ending.execution_id)
+                        {
+                            e.unconfirmed_end = true;
+                        }
+                    }
+                }
+                _ => unreachable!("only tool and catalog requests are retired"),
+            }
+        }
+        self.retired.push_back(request);
+    }
+
+    fn take_response(&mut self, id: &Value) -> Option<PendingRequest> {
+        let key = id.to_string();
+        if self.active.get(&key).is_some_and(|r| r.dispatched) {
+            return self.active.remove(&key);
+        }
+        let index = self.retired.iter().position(|r| r.id == *id)?;
+        self.retired.remove(index)
+    }
+
+    fn has_unanswered_tool(&self) -> bool {
+        self.tool_evicted
+            || self
+                .active
+                .values()
+                .chain(&self.retired)
+                .any(|r| r.dispatched && matches!(r.kind, RequestKind::ToolCall { .. }))
+    }
+}
+
+pub(super) enum Destination {
     Native(Value),
     Local(Value),
     Ignore,
@@ -396,7 +526,7 @@ fn local_error(id: Value, code: i32, message: impl Into<String>) -> Destination 
     )
 }
 
-fn route_host(
+pub(super) fn route_host(
     mut row: Value,
     pending: &mut Pending,
     turns: &mut TurnTracker,
@@ -415,18 +545,23 @@ fn route_host(
             Destination::Native(row)
         };
     };
-    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+    const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+    if !(id.is_string()
+        || id
+            .as_i64()
+            .is_some_and(|n| (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n)))
+    {
         return local_error(
             Value::Null,
             -32600,
-            "request id must be a string or integer",
+            "request id must be a string or safe integer",
         );
     }
     let key = id.to_string();
-    if pending.contains_key(&key) {
+    if pending.active.contains_key(&key) || pending.retired.iter().any(|r| r.id == id) {
         return local_error(id, -32600, "native relay request id is already pending");
     }
-    if pending.len() >= MAX_ACTIVE_REQUESTS {
+    if pending.active.len() >= MAX_ACTIVE_REQUESTS {
         return local_error(
             id,
             -32603,
@@ -451,19 +586,22 @@ fn route_host(
                     format!("native tool '{name}' is disabled by launch configuration"),
                 );
             }
-            match turns.prepare_call_meta(&mut row["params"], &name) {
-                Ok(ending) => RequestKind::ToolCall { ending },
+            match turns.prepare_queued_call_meta(&mut row["params"], &name) {
+                Ok(ending) => RequestKind::ToolCall {
+                    js: name == "js",
+                    ending,
+                },
                 Err(error) => return local_error(id, -32602, error.to_string()),
             }
         }
         _ => RequestKind::Other,
     };
-    pending.insert(
+    pending.active.insert(
         key,
         PendingRequest {
             id,
             kind,
-            cancelled: false,
+            dispatched: false,
         },
     );
     Destination::Native(row)
@@ -479,16 +617,10 @@ impl PendingRequest {
             }
             RequestKind::ToolCall {
                 ending: Some(ending),
+                ..
             } if row.get("error").is_none() => turns.confirm(&ending, &row["result"]),
             _ => {}
         }
-    }
-
-    fn retain_after_cancel(&self) -> bool {
-        matches!(
-            self.kind,
-            RequestKind::Catalog | RequestKind::ToolCall { ending: Some(_) }
-        )
     }
 }
 
@@ -506,7 +638,8 @@ where
     F: std::future::Future<Output = ()>,
 {
     let mut turns = TurnTracker::new();
-    let mut pending = Pending::new();
+    let mut pending = Pending::default();
+    let mut reverse_replies = BTreeMap::new();
     let mut deferred_reply = None;
     let mut write_failed = false;
     let mut host_eof = false;
@@ -529,7 +662,7 @@ where
                 bail!("native service closed connection");
             }
             if host_eof && !native_eof && !native_writer.has_outbound() && !host_writer.has_outbound() {
-                let interrupted = pending.values().any(|r| !r.cancelled && matches!(r.kind, RequestKind::ToolCall { .. }));
+                let interrupted = pending.has_unanswered_tool();
                 return Ok::<_, anyhow::Error>(if interrupted {
                     "Interrupt"
                 } else {
@@ -551,10 +684,15 @@ where
                     };
                     match route_host(row, &mut pending, &mut turns, tools) {
                         Destination::Native(row) => {
-                            let cancelled_id = (row["method"] == "notifications/cancelled")
-                                .then(|| row["params"]["requestId"].to_string())
-                                .filter(|id| pending.contains_key(id));
-                            native_writer.enqueue(row, cancelled_id)?;
+                            let tag = match (row.get("method"), row.get("id")) {
+                                (Some(_), Some(id)) => Some(FrameTag::Request(id.to_string())),
+                                (None, Some(id)) if reverse_replies.contains_key(&id.to_string()) => Some(FrameTag::ReverseReply(id.to_string())),
+                                (Some(method), None) if method == "notifications/cancelled" => {
+                                    row["params"].get("requestId").map(Value::to_string).filter(|key| pending.active.contains_key(key)).map(FrameTag::Cancellation)
+                                }
+                                _ => None,
+                            };
+                            native_writer.enqueue(row, tag)?;
                         }
                         // One frame of lookahead lets reverse traffic flow until a local
                         // error actually needs space in the already-full host queue.
@@ -581,37 +719,53 @@ where
                         bail!("expected a native JSON-RPC object");
                     }
                     if row.get("method").is_none() {
-                        if let Some(request) = row.get("id").and_then(|id| pending.remove(&id.to_string())) {
+                        if let Some(request) = row.get("id").and_then(|id| pending.take_response(id)) {
                             native_writer.forget_cancellation(&request.id.to_string());
                             request.accept_response(&mut row, &mut turns, tools);
+                        } else if pending.catalog_evicted {
+                            // After a tombstone expires an uncorrelated late catalog still obeys launch policy.
+                            if let Some(result) = row.get_mut("result") { tools.filter_catalog(result); }
+                        }
+                    } else if row["method"] == "notifications/cancelled" && row.get("id").is_none() {
+                        if let Some(id) = row["params"].get("requestId").map(Value::to_string) {
+                            reverse_replies.remove(&id);
+                            native_writer.forget_reverse_reply(&id);
+                        }
+                    } else if let Some(reply) = noninteractive_reply(&row, CLIENT_ENDED) {
+                        let key = row["id"].to_string();
+                        if reverse_replies.contains_key(&key) {
+                            bail!("native reverse request id is already pending");
+                        }
+                        reverse_replies.insert(key, reply);
+                        // The single over-limit frame is settled locally during shutdown.
+                        if reverse_replies.len() > MAX_ACTIVE_REQUESTS {
+                            bail!("native reverse request limit of {MAX_ACTIVE_REQUESTS} exceeded");
                         }
                     }
                     host_writer.enqueue(row, None)?;
                 }
-                flushed = native_writer.flush_next("native transport write timed out"), if !native_eof && native_writer.has_outbound() => {
+                flushed = native_writer.flush_next("native transport write timed out", |id| pending.dispatch(id, &mut turns)), if !native_eof && native_writer.has_outbound() => {
                     match flushed {
-                        Ok(Some(id)) => {
-                            if let Some(request) = pending.get_mut(&id) {
-                                if request.retain_after_cancel() {
-                                    request.cancelled = true;
-                                } else {
-                                    pending.remove(&id);
-                                    native_writer.forget_cancellation(&id);
-                                }
-                            }
+                        Ok(Some(FrameTag::Cancellation(id))) => {
+                            pending.retire(&id, &mut turns);
+                            native_writer.forget_cancellation(&id);
                         }
-                        Ok(None) => {}
+                        Ok(Some(FrameTag::ReverseReply(id))) => {
+                            reverse_replies.remove(&id);
+                            native_writer.forget_reverse_reply(&id);
+                        }
+                        Ok(None | Some(FrameTag::Request(_))) => {}
                         Err(error) => {
                             write_failed = true;
                             bail!("native transport write failed; outcome unknown and not replayed: {error:#}");
                         }
                     }
                 }
-                flushed = host_writer.flush_next("client transport write timed out"), if host_writer.has_outbound() => {
+                flushed = host_writer.flush_next("client transport write timed out", |_| {}), if host_writer.has_outbound() => {
                     flushed?;
                 }
                 _ = &mut stop => {
-                    if native_writer.has_active_write() {
+                    if native_writer.has_partial_write() {
                         write_failed = true;
                         bail!("native action interrupted during write; outcome unknown and not replayed");
                     }
@@ -626,14 +780,23 @@ where
     .await;
 
     let event = outcome.as_ref().copied().unwrap_or("Interrupt");
-    let mut unconfirmed_end = false;
+    let mut unconfirmed_end = pending.ending_evicted;
     let mut cancellations = Vec::new();
-    for request in pending.into_values() {
-        if !request.cancelled && !matches!(request.kind, RequestKind::Initialize) {
+    for (request, cancel_sent) in pending
+        .active
+        .into_values()
+        .map(|r| (r, false))
+        .chain(pending.retired.into_iter().map(|r| (r, true)))
+    {
+        if !request.dispatched {
+            continue;
+        }
+        if !cancel_sent && !matches!(request.kind, RequestKind::Initialize) {
             cancellations.push(request.id);
         }
         if let RequestKind::ToolCall {
             ending: Some(ending),
+            ..
         } = request.kind
         {
             unconfirmed_end = true;
@@ -648,6 +811,7 @@ where
         cleanup_session(
             native,
             write_failed,
+            reverse_replies.into_values(),
             cancellations,
             turns.cleanup_contexts(),
             tools,

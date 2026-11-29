@@ -11,4 +11,6 @@ pub use launch::{Launch, NativeEnvVar, NativeServer};
 pub use relay::run_mcp;
 
 #[cfg(test)]
+mod proptests;
+#[cfg(test)]
 mod tests;
