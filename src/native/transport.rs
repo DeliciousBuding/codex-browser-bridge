@@ -75,8 +75,15 @@ impl OwnedProcess {
         if let Err(error) = self.child.start_kill() {
             #[cfg(unix)]
             {
+                // Linux returns ESRCH when the process group is empty; macOS/XNU can
+                // return EPERM when the only remaining member is an already-exited
+                // zombie leader (pinned by waitid(WNOWAIT) above).
+                const POSIX_EPERM: i32 = 1;
                 const POSIX_ESRCH: i32 = 3;
-                if error.raw_os_error() != Some(POSIX_ESRCH) {
+                let zombie_only_eperm = cfg!(target_os = "macos")
+                    && matches!(graceful, Ok(Ok(())))
+                    && error.raw_os_error() == Some(POSIX_EPERM);
+                if error.raw_os_error() != Some(POSIX_ESRCH) && !zombie_only_eperm {
                     return Err(error.into());
                 }
             }
