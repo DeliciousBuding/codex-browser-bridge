@@ -80,11 +80,17 @@ impl Drop for OwnedProcess {
     }
 }
 
+pub(super) enum FrameTag {
+    Request(String),
+    Cancellation(String),
+    ReverseReply(String),
+}
+
 struct OutboundFrame {
     bytes: Vec<u8>,
     written: usize,
     deadline: Option<tokio::time::Instant>,
-    cancelled_id: Option<String>,
+    tag: Option<FrameTag>,
 }
 
 pub(super) struct JsonReader<R> {
@@ -131,7 +137,7 @@ pub(super) struct JsonWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> JsonWriter<W> {
-    pub(super) fn enqueue(&mut self, row: Value, cancelled_id: Option<String>) -> Result<()> {
+    pub(super) fn enqueue(&mut self, row: Value, tag: Option<FrameTag>) -> Result<()> {
         let mut bytes = serde_json::to_vec(&row)?;
         bytes.push(b'\n');
         self.outbound_bytes = self.outbound_bytes.saturating_add(bytes.len());
@@ -139,7 +145,7 @@ impl<W: AsyncWrite + Unpin> JsonWriter<W> {
             bytes,
             written: 0,
             deadline: None,
-            cancelled_id,
+            tag,
         });
         Ok(())
     }
@@ -148,8 +154,8 @@ impl<W: AsyncWrite + Unpin> JsonWriter<W> {
     // receipt must not retire a later request which reuses the same id.
     pub(super) fn forget_cancellation(&mut self, id: &str) {
         for frame in &mut self.outbound {
-            if frame.cancelled_id.as_deref() == Some(id) {
-                frame.cancelled_id = None;
+            if matches!(&frame.tag, Some(FrameTag::Cancellation(key)) if key == id) {
+                frame.tag = None;
             }
         }
     }
@@ -176,7 +182,8 @@ impl<W: AsyncWrite + Unpin> JsonWriter<W> {
     pub(super) async fn flush_next(
         &mut self,
         timeout_context: &'static str,
-    ) -> Result<Option<String>> {
+        mut on_dispatch: impl FnMut(&str),
+    ) -> Result<Option<FrameTag>> {
         let Some(front) = self.outbound.front_mut() else {
             return Ok(None);
         };
@@ -191,6 +198,11 @@ impl<W: AsyncWrite + Unpin> JsonWriter<W> {
             if count == 0 {
                 bail!("transport closed during write");
             }
+            if front.written == 0 {
+                if let Some(FrameTag::Request(id)) = &front.tag {
+                    on_dispatch(id);
+                }
+            }
             front.written += count;
         }
         tokio::time::timeout_at(deadline, self.writer.flush())
@@ -198,7 +210,7 @@ impl<W: AsyncWrite + Unpin> JsonWriter<W> {
             .map_err(|_| anyhow::anyhow!("{timeout_context}"))??;
         let completed = self.outbound.pop_front().expect("front frame existed");
         self.outbound_bytes = self.outbound_bytes.saturating_sub(completed.bytes.len());
-        Ok(completed.cancelled_id)
+        Ok(completed.tag)
     }
 }
 

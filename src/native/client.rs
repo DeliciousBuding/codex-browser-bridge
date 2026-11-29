@@ -1,11 +1,11 @@
 use super::{
     launch::{Launch, ToolPolicy},
-    relay::{cleanup_session, Ending, TurnTracker},
+    relay::{cleanup_session, noninteractive_reply, Ending, TurnTracker},
     transport::{finish, shutdown_signal, JsonTransport, OwnedProcess, MAX_CLI_LINE_BYTES},
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{collections::BTreeSet, io::Write, path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use uuid::Uuid;
 
@@ -140,27 +140,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
         self.write_failed = false;
 
         loop {
-            let row = self
+            let mut row = self
                 .native
                 .receive()
                 .await?
                 .context("native service closed connection")?;
-            if let Some(req_method) = row.get("method").and_then(Value::as_str) {
-                if let Some(req_id) = row.get("id").cloned() {
-                    let reply = if req_method == "ping" {
-                        json!({"jsonrpc": "2.0", "id": req_id, "result": {}})
-                    } else if req_method == "elicitation/create" {
-                        json!({"jsonrpc": "2.0", "id": req_id, "result": {"action": "cancel"}})
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32603,
-                                "message": "native request requires an interactive MCP host; CLI did not approve this application"
-                            }
-                        })
-                    };
+            if row.get("method").is_some() {
+                if let Some(reply) = noninteractive_reply(&row, "native request requires an interactive MCP host; CLI did not approve this application") {
                     self.write_failed = true;
                     self.native.send(reply).await?;
                     self.write_failed = false;
@@ -168,11 +154,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
                 continue;
             }
             if row.get("id") == Some(&id) {
+                let result = match (
+                    row.get("error").is_some(),
+                    row.get_mut("result").map(Value::take),
+                ) {
+                    (false, Some(result)) => Ok(result),
+                    (true, None) => Err(NativeRpcError(row).into()),
+                    _ => bail!(
+                        "native JSON-RPC response must contain exactly one of result or error"
+                    ),
+                };
                 self.active_request = None;
-                if row.get("error").is_some() {
-                    return Err(NativeRpcError(row).into());
-                }
-                return Ok(row.get("result").cloned().unwrap_or(Value::Null));
+                return result;
             }
         }
     }
@@ -269,6 +262,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
         let cleanup = cleanup_session(
             &mut self.native,
             self.write_failed,
+            [],
             self.active_request.take(),
             self.turns.cleanup_contexts(),
             &self.tool_policy,
@@ -336,7 +330,7 @@ pub async fn run_cli(
                 } else {
                     Value::Array(tools)
                 };
-                println!("{}", serde_json::to_string(&output)?);
+                write_cli_json(&output)?;
             }
             crate::cli::Command::Call { name, arguments } => {
                 if name.trim().is_empty() {
@@ -417,46 +411,53 @@ pub async fn run_cli(
 pub(super) fn save_images(value: &Value, directory: &Path) -> Result<Vec<Value>> {
     use base64::Engine;
     std::fs::create_dir_all(directory)?;
-    let mut artifacts = Vec::new();
-    for (index, content) in value
+    let mut created = Vec::new();
+    let result = value
         .get("content")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .enumerate()
-    {
-        if content["type"] != "image" {
-            continue;
-        }
-        let mime = content["mimeType"]
-            .as_str()
-            .context("native image MIME missing")?;
-        let extension = match mime {
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/webp" => "webp",
-            _ => bail!("native image format cannot be saved: {mime}"),
-        };
-        let bytes = base64::engine::general_purpose::STANDARD.decode(
-            content["data"]
+        .filter(|(_, content)| content["type"] == "image")
+        .map(|(index, content)| {
+            let mime = content["mimeType"]
                 .as_str()
-                .context("native image data missing")?,
-        )?;
-        let path = directory.join(format!("native-{}-{index}.{extension}", Uuid::new_v4()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        std::io::Write::write_all(&mut file, &bytes)?;
-        artifacts.push(json!({
-            "content_index": index,
-            "path": path,
-            "mimeType": mime,
-            "bytes": bytes.len(),
-            "_meta": content.get("_meta")
-        }));
+                .context("native image MIME missing")?;
+            let extension = match mime {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                _ => bail!("native image format cannot be saved: {mime}"),
+            };
+            let bytes = base64::engine::general_purpose::STANDARD.decode(
+                content["data"]
+                    .as_str()
+                    .context("native image data missing")?,
+            )?;
+            let path = directory.join(format!("native-{}-{index}.{extension}", Uuid::new_v4()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            created.push(path.clone());
+            file.write_all(&bytes)?;
+            Ok(json!({
+                "content_index": index,
+                "path": path,
+                "mimeType": mime,
+                "bytes": bytes.len(),
+                "_meta": content.get("_meta")
+            }))
+        })
+        .collect::<Result<Vec<_>>>();
+    if result.is_err() {
+        for path in created {
+            if let Err(error) = std::fs::remove_file(path) {
+                tracing::warn!(%error, "could not remove incomplete native image artifact");
+            }
+        }
     }
-    Ok(artifacts)
+    result
 }
 
 /// A native tool completed and reported `isError: true`; the session ended
@@ -484,9 +485,14 @@ impl std::fmt::Display for NativeRpcError {
 
 impl std::error::Error for NativeRpcError {}
 
+fn write_cli_json(value: &Value) -> Result<()> {
+    writeln!(std::io::stdout().lock(), "{value}")?;
+    Ok(())
+}
+
 pub fn print_rpc_error(error: &anyhow::Error) -> Result<()> {
     if let Some(error) = error.downcast_ref::<NativeRpcError>() {
-        println!("{}", serde_json::to_string(&error.0)?);
+        write_cli_json(&error.0)?;
     }
     Ok(())
 }
@@ -531,9 +537,10 @@ fn print_tool_result(
     omit_inline_images: bool,
 ) -> Result<()> {
     prepare_tool_result(&mut value, image_dir, omit_inline_images)?;
-    println!("{}", serde_json::to_string(&value)?);
-    if value.get("isError") == Some(&Value::Bool(true)) {
-        return Err(NativeToolFailed.into());
+    write_cli_json(&value)?;
+    match value.get("isError") {
+        None | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(NativeToolFailed.into()),
+        _ => bail!("native tool result isError must be a boolean"),
     }
-    Ok(())
 }

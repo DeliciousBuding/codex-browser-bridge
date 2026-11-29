@@ -47,10 +47,29 @@ fn python_executable() -> &'static str {
 
 struct Fixture {
     root: tempfile::TempDir,
+    #[cfg(windows)]
+    _slot: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+fn fixture_slot() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    // Each fixture starts an adapter and two Python processes. Bound parallel
+    // launches so Windows process startup doesn't exhaust the MCP test deadlines.
+    static SLOTS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    SLOTS[NEXT.fetch_add(1, Ordering::Relaxed) % SLOTS.len()]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Fixture {
     fn new() -> Self {
+        #[cfg(windows)]
+        let slot = fixture_slot();
         let root = tempfile::tempdir().unwrap();
         let python = python_executable();
         std::fs::copy(
@@ -98,7 +117,11 @@ impl Fixture {
             "disabled_tools":["js_reset"]
         }}});
         std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
-        Self { root }
+        Self {
+            root,
+            #[cfg(windows)]
+            _slot: slot,
+        }
     }
 
     fn command(&self) -> Command {
@@ -1232,5 +1255,136 @@ fn native_cli_batch_can_end_one_of_two_explicit_turns() {
             ("turn_ended", "b")
         ]
     );
+    fixture.assert_processes_exited();
+}
+
+#[test]
+fn native_cli_broken_stdout_runs_interrupt_cleanup_and_reaps_the_worker() {
+    let fixture = Fixture::new();
+    let log = fixture.root.path().join("stderr.log");
+    let mut child = fixture
+        .command()
+        .arg("batch")
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take().unwrap());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"name\":\"js\"}\n")
+        .unwrap();
+    let status = wait(&mut child, Duration::from_secs(15));
+    let diagnostic = std::fs::read_to_string(log).unwrap();
+    assert_eq!(status.code(), Some(1), "{diagnostic}");
+    let frames = fixture.frames();
+    let calls: Vec<_> = frames
+        .iter()
+        .filter(|row| row["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2, "{diagnostic}");
+    assert_eq!(calls[0]["params"]["name"], "js");
+    assert_eq!(calls[1]["params"]["name"], "turn_ended");
+    assert_eq!(
+        calls[1]["params"]["arguments"]["hook_event_name"],
+        "Interrupt"
+    );
+    assert_eq!(
+        calls[0]["params"]["_meta"]["x-codex-turn-metadata"],
+        calls[1]["params"]["_meta"]["x-codex-turn-metadata"]
+    );
+    fixture.assert_processes_exited();
+}
+
+#[test]
+fn native_mcp_replies_to_forwarded_worker_ping_when_host_closes_stdin() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.root.path().join("native_mcp.py"),
+        r#"
+import json, pathlib, sys
+print(json.dumps({"id":"probe","method":"ping"}), flush=True)
+pathlib.Path("frames.jsonl").write_text(sys.stdin.read())
+"#,
+    )
+    .unwrap();
+    let mut child = fixture.command().spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"id":"probe","method":"ping"})
+    );
+    drop(child.stdin.take());
+    assert!(wait(&mut child, Duration::from_secs(15)).success());
+    assert_eq!(
+        fixture.frames(),
+        [json!({"jsonrpc":"2.0","id":"probe","result":{}})]
+    );
+}
+
+#[test]
+fn native_cli_malformed_is_error_exits_nonzero_and_interrupts_the_turn() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.root.path().join("native_mcp.py"),
+        r#"
+import json, sys
+for line in sys.stdin:
+    row = json.loads(line)
+    with open("frames.jsonl", "a") as log:
+        log.write(line)
+    if "id" not in row:
+        continue
+    if row["method"] == "initialize":
+        result = {"protocolVersion":"2025-06-18"}
+    elif row["params"]["name"] == "js":
+        result = {"isError":"true"}
+    else:
+        result = {}
+    print(json.dumps({"id":row["id"],"result":result}), flush=True)
+"#,
+    )
+    .unwrap();
+    let output = run_output(fixture.command().args(["call", "js", "{}"]), b"");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("isError must be a boolean"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"isError":"true"})
+    );
+    assert_eq!(
+        fixture.frames().last().unwrap()["params"]["arguments"]["hook_event_name"],
+        "Interrupt"
+    );
+}
+
+#[test]
+fn native_cli_tools_exits_cleanly_when_catalog_output_pipe_is_closed() {
+    let fixture = Fixture::new();
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let mut child = fixture
+        .command()
+        .arg("tools")
+        .stdout(write)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(wait(&mut child, Duration::from_secs(15)).code(), Some(1));
+    assert!(fixture
+        .frames()
+        .iter()
+        .any(|row| row["method"] == "tools/list"));
+    assert!(fixture.root.path().join("stdin-eof").exists());
     fixture.assert_processes_exited();
 }
