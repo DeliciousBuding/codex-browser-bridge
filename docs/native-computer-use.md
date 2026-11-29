@@ -285,9 +285,10 @@ held input have been cleaned up.
 
 Native reference: `cua-repl` 0.1.5 / Sky 0.7.21 and Codex host source
 `30c75292aa4c8ab614c99f8d7a38e0d60b9347da`. The readable source is a reference,
-not the exact source of every installed Codex binary. Tracking and
-remaining platform checks live in
-[issue #57](https://github.com/DeliciousBuding/codex-browser-bridge/issues/57).
+not the exact source of every installed Codex binary. Historical native-relay
+rollout notes are archived in closed
+[issue #57](https://github.com/DeliciousBuding/codex-browser-bridge/issues/57);
+file a focused issue for any new platform- or client-specific bug.
 
 On 2026-11-29, a Windows x64 source build discovered the Codex `26.1120.50957` direct-launch `unified-computer-use` runtime. `discover` resolved the launch row, `doctor` connected, and `claude mcp list` connected from an isolated `CLAUDE_CONFIG_DIR`. All three checks used automatic discovery without `--native-config`.
 

@@ -17,7 +17,7 @@ Current contracts and verification status:
 [docs/native-computer-use.md](docs/native-computer-use.md) and
 [CHANGELOG.md](CHANGELOG.md).
 
-## Delivered (`v2.0.0` – `v3.0.2`)
+## Delivered (`v2.0.0` – `v3.0.3`)
 
 - **Native-only relay (`v3.0.1`)**: `--surface native-browser` (default)
   relays the installed Codex `node_repl` Browser runtime and `--surface
@@ -29,18 +29,22 @@ Current contracts and verification status:
   filters (`enabled_tools` before `disabled_tools`), Codex correlation
   metadata fill-in, `elicitation/create` approval passthrough, bounded frame
   and backlog limits, and `turn_ended` cleanup on EOF/`SIGINT`/`SIGTERM`.
-- **Native Computer Use adapter (`#57`, `v2.1.0` – `v2.1.1`)**: host launch-row
-  discovery, Codex CLI environment and Windows `PATH`/`PATHEXT` parity, unified
+- **Native Computer Use adapter (`#57`, `v2.1.0` – `v3.0.3`)**: host launch-row
+  discovery (including Codex `26.1120+` direct-launch `node_repl.exe` rows),
+  Codex CLI environment and Windows `PATH`/`PATHEXT` parity, unified
   cancel-safe transport across `--mode mcp` and CLI/doctor (`call`, `batch`,
   `tools`, `--image-dir`), and Windows JobObject / Unix process-group teardown.
 - **Removed in 3.0.1**: the legacy Chromium extension adapter, its structured
   `codex_*` tools and profiles, the interactive REPL, session files, the
   method-parity matrix, and the agent-surface drift checker.
-- **Supply chain & distribution**: zero-exception `cargo-deny` gate, checksummed
-  Windows/Linux/macOS x64 and arm64 binaries with GitHub artifact attestations, npm
-  Trusted Publishing, and Claude Code plugin packaging.
-- **Native alignment (`v3.0.2`)**: acknowledged turn cleanup, structured CLI
-  errors and legacy protocol validation, native CUA entry selection and tab
+- **Supply chain & distribution**: zero-exception `cargo-deny` gate across CI
+  and release, checksummed Windows/Linux/macOS x64 and arm64 binaries with
+  GitHub artifact attestations, npm Trusted Publishing, and Claude Code plugin
+  packaging.
+- **Native alignment & lifecycle hardening (`v3.0.2` – `v3.0.3`)**: multi-turn
+  tracking and acknowledged `turn_ended` cleanup, bounded host/native EOF frame
+  draining and partial-write safety, bounded Tokio runtime shutdown, structured
+  CLI errors and legacy protocol validation, native CUA entry selection and tab
   retention, and explicit receiving-host token/UI boundaries.
 
 ## Next iterations
@@ -51,9 +55,12 @@ Prioritize native launch, client approvals, session isolation and cleanup across
 platforms. Behavior gaps in the installed runtimes do not require a parallel
 implementation in this repository.
 
-### 2. Native Computer Use surface — runtime & platform coverage
+### 2. Platform & desktop verification coverage
 
-Tracked in [issue #57](https://github.com/DeliciousBuding/codex-browser-bridge/issues/57):
+Historical tracking completed in
+[issue #57](https://github.com/DeliciousBuding/codex-browser-bridge/issues/57).
+Open a focused issue if a concrete defect reproduces in any of the remaining
+unverified desktop environments:
 
 - **Desktop interaction edge cases**: physical held-input release verification
   on interrupt, user takeover during active runs, and multi-display / DPI /
