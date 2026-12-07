@@ -40,6 +40,7 @@ Codex / ChatGPT desktop 已经能通过内置原生运行时直接控制浏览�
 
 - 单元与集成测试使用 fixture launch row 和 mock worker，不依赖真实桌面应用。
 - `tests/native_process.rs` 覆盖自有进程树的创建与收尾。
+- npm 测试（`npm --prefix npm test`）同时覆盖安装器、包装脚本的更新检查与 `scripts/bump-version.js`。
 - 等待必须 bounded：正向往返与 spawned task join 用明确 timeout，负向断言（不得转发某请求）用短 grace window。
 - 测试只验证现役中继行为，不锁文档字样或静态措辞。
 
@@ -74,6 +75,7 @@ src/
   native/mod.rs        子模块声明与公共入口导出
   native/launch.rs     launch row 发现、命令解析与环境策略
   native/drift.rs      上游漂移容忍：按运行时身份选行、失效打包路径内存改写
+  native/update.rs     更新可见性：只读 npm 包装脚本写的已发布版本缓存
   native/transport.rs  worker 进程树、stdio 帧读写与缓冲上限
   native/relay.rs      全双工 MCP 转发、调用关联与 turn 清理
   native/client.rs     CLI、目录查询与 doctor

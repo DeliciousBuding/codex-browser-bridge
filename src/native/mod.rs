@@ -6,6 +6,7 @@ mod drift;
 mod launch;
 mod relay;
 mod transport;
+mod update;
 
 pub use client::{print_rpc_error, run_cli, run_doctor};
 pub use launch::{Launch, NativeEnvVar, NativeServer};

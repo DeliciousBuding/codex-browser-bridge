@@ -14,6 +14,7 @@ function requiredFilesForEnv(env = process.env) {
     "docs/upgrade-v3.md",
     "docs/native-computer-use.md",
     "scripts/install.js",
+    "scripts/update-check.js",
     "bin/codex-browser-bridge.js",
     "examples/README.md",
     "examples/antigravity.json",

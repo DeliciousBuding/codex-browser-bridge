@@ -1,0 +1,49 @@
+name: Upstream Watch
+
+on:
+  schedule:
+    # Daily ~03:17 UTC — off-round minute to spread load across the fleet.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: advisories and version drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+      # `cargo deny check` runs all four checks against deny.toml. Its advisories
+      # check queries the same RustSec advisory-db as cargo-audit, so a new
+      # advisory or a yanked crate fails here before the next release needs it.
+      - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2
+        with:
+          command: check
+          rust-version: "1.88.0"
+      - name: Repository and published version drift
+        run: node scripts/check-upstream-drift.js
+      - name: Ensure the watch label exists
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh label create upstream-watch --color 0E8A16 --description "Daily upstream and dependency watch" --force
+      - name: Open or update the watch issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          body="Daily upstream watch failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          existing=$(gh issue list --label upstream-watch --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "upstream watch failed on $(date -u +%F)" --label upstream-watch --body "$body"
+          fi

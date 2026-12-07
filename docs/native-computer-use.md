@@ -314,6 +314,16 @@ warning per adaptation at startup. `scripts/check-upstream-drift.js` compares
 the installed launch rows with `tests/fixtures/codex/<version>/` and the
 repository version with the published npm version.
 
+## Update visibility
+
+The npm wrapper refreshes a published-version cache
+(`%LOCALAPPDATA%\codex-browser-bridge\update.json` on Windows, `$XDG_CACHE_HOME`
+or `~/.cache` elsewhere, or `CODEX_BRIDGE_UPDATE_CACHE`) at most once a day
+with a 1.5 second bounded request. `doctor` reports `update_available` and an
+upgrade hint, and an MCP connection logs one `tracing` warning when the cached
+version is newer than the build. The bridge never downloads or installs a new
+version, and `--version` / `--help` skip the check so they stay instant.
+
 ## Verification status
 
 Native reference: `cua-repl` 0.1.5 / Sky 0.7.21 and Codex host source

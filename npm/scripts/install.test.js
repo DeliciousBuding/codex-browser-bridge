@@ -572,7 +572,12 @@ function wrapperFixture(t) {
   fs.mkdirSync(path.join(root, "scripts"));
   fs.copyFileSync(require.resolve("../package.json"), path.join(root, "package.json"));
   fs.copyFileSync(require.resolve("./install"), path.join(root, "scripts", "install.js"));
+  fs.copyFileSync(require.resolve("./update-check"), path.join(root, "scripts", "update-check.js"));
   fs.copyFileSync(require.resolve("../bin/codex-browser-bridge.js"), wrapper);
+  // Keep the wrapper's update check off the network: a fresh cache, no request.
+  const cache = path.join(root, "update.json");
+  fs.writeFileSync(cache, JSON.stringify({ checked_at: Date.now(), latest: "0.0.0" }));
+  process.env.CODEX_BRIDGE_UPDATE_CACHE = cache;
   const native = path.join(bin, process.platform === "win32" ? "codex-browser-bridge.exe" : "codex-browser-bridge");
   if (process.platform === "win32") fs.copyFileSync(process.execPath, native);
   else fs.symlinkSync(process.execPath, native);

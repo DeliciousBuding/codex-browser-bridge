@@ -312,11 +312,16 @@ pub async fn run_doctor(launch: Launch) -> Result<()> {
             ));
         }
     }
+    let update_available = super::update::available_update();
+    if let Some(latest) = &update_available {
+        warnings.push(super::update::upgrade_hint(latest));
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "bridge_version": env!("CARGO_PKG_VERSION"),
             "codex_app_version": launch.env.get("BROWSER_USE_CODEX_APP_VERSION"),
+            "update_available": update_available,
             "launch": launch.summary(),
             "protocol": protocol,
             "protocol_untested": untested,

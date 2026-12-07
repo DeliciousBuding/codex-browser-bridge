@@ -376,6 +376,9 @@ pub async fn run_mcp(launch: Launch) -> Result<()> {
     for warning in &launch.warnings {
         tracing::warn!(target: "codex-browser-bridge", "{warning}");
     }
+    if let Some(latest) = super::update::available_update() {
+        tracing::warn!(target: "codex-browser-bridge", "{}", super::update::upgrade_hint(&latest));
+    }
     let tools = launch.tool_policy();
     let (mut process, output, input) = OwnedProcess::spawn(&launch)?;
     let mut native = JsonTransport::new(output, input);
