@@ -6,6 +6,16 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.7] - 2026-12-08
+
+### Added
+
+- Added `mcpName` to the published npm package so the official MCP registry can verify ownership of `io.github.DeliciousBuding/codex-browser-bridge`; the package-content and plugin-surface checks now require it to equal the `server.json` name.
+
+### Changed
+
+- The MCP registry publish workflow waits for the npm package of the tagged version before publishing, so a tag push cannot race the release workflow.
+
 ## [3.0.6] - 2026-12-08
 
 ### Added

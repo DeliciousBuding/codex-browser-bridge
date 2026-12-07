@@ -6,7 +6,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@delicious233/codex-browser-bridge@3.0.6",
+        "@delicious233/codex-browser-bridge@3.0.7",
         "--surface",
         "native-browser",
         "--mode",
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@delicious233/codex-browser-bridge@3.0.6",
+        "@delicious233/codex-browser-bridge@3.0.7",
         "--surface",
         "computer",
         "--mode",

@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [3.0.7] - 2026-12-08
+
+### 新增
+
+- 发布的 npm 包新增 `mcpName`（`io.github.DeliciousBuding/codex-browser-bridge`），供官方 MCP registry 校验归属；包内容检查与插件面检查都要求它与 `server.json` 的 `name` 一致。
+
+### 变更
+
+- MCP registry 发布工作流在发布前先等待该 tag 版本的 npm 包就绪，避免与发版工作流抢跑。
+
 ## [3.0.6] - 2026-12-08
 
 ### 新增

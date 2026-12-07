@@ -29,6 +29,18 @@ jobs:
           chmod +x "$publisher"
           echo "PUBLISHER=$publisher" >> "$GITHUB_ENV"
           "$publisher" --version
+      - name: Wait for the npm package of this version
+        run: |
+          version=$(node -p "require('./server.json').version")
+          for attempt in $(seq 1 40); do
+            if curl -fsSL "https://registry.npmjs.org/@delicious233%2fcodex-browser-bridge/$version" >/dev/null 2>&1; then
+              echo "npm has $version"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "npm does not have $version yet" >&2
+          exit 1
       - name: Log in with GitHub OIDC
         run: |
           "$PUBLISHER" login github-oidc

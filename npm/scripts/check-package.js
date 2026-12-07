@@ -84,6 +84,14 @@ function main() {
       throw new Error(`npm package contains unexpected file ${file}`);
     }
   }
+  const serverManifest = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "..", "..", "server.json"), "utf8")
+  );
+  if (packageJson.mcpName !== serverManifest.name) {
+    throw new Error(
+      `published package mcpName must equal server.json name (${serverManifest.name}), got ${packageJson.mcpName}`
+    );
+  }
   const scripts = packageJson.scripts || {};
   const scriptNames = Object.keys(scripts).sort();
   if (JSON.stringify(scriptNames) !== JSON.stringify(["postinstall"])) {

@@ -80,6 +80,9 @@ if (cursorPlugin.mcpServers !== "./mcp.json") {
 }
 
 requireVersion(serverManifest, "server.json", packageJson.version);
+if (packageJson.mcpName !== serverManifest.name) {
+  failures.push(`npm/package.json mcpName must equal server.json name (${serverManifest.name})`);
+}
 // The official MCP registry rejects a description longer than 100 characters.
 if (typeof serverManifest.description === "string" && serverManifest.description.length > 100) {
   failures.push(
