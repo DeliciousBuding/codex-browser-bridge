@@ -1,13 +1,13 @@
 {
   "name": "@delicious233/codex-browser-bridge",
-  "version": "3.0.5",
+  "version": "3.0.6",
   "private": false,
   "description": "MCP server and CLI that reuse the installed Codex Browser Use and Computer Use runtimes from Claude Code and other MCP clients.",
   "bin": {
     "codex-browser-bridge": "bin/codex-browser-bridge.js"
   },
   "scripts": {
-    "test": "node --test scripts/install.test.js ../scripts/check-contracts.test.js",
+    "test": "node --test scripts/install.test.js scripts/update-check.test.js ../scripts/check-contracts.test.js ../scripts/bump-version.test.js",
     "check:package": "node scripts/check-package.js",
     "prepack": "node scripts/prepare-package.js",
     "postpack": "node scripts/clean-package.js",
@@ -22,6 +22,7 @@
     "bin/codex-browser-bridge.js",
     "checksums.json",
     "scripts/install.js",
+    "scripts/update-check.js",
     "examples/",
     "skills/"
   ],
@@ -60,6 +61,13 @@
   "engines": {
     "node": ">=18"
   },
-  "os": ["win32", "linux", "darwin"],
-  "cpu": ["x64", "arm64"]
+  "os": [
+    "win32",
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ]
 }

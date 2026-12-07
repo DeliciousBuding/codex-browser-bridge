@@ -6,6 +6,18 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.6] - 2026-12-08
+
+### Added
+
+- Added update visibility without new dependencies: the npm wrapper refreshes a published-version cache at most once a day with a bounded request, `doctor` reports `update_available` with an upgrade hint, and an MCP connection logs one warning when a newer version exists. Nothing is downloaded or installed automatically.
+- Added `scripts/bump-version.js <version>`, which rewrites every version pin, refreshes `Cargo.lock` and verifies the plugin surface.
+- Added a daily `Upstream Watch` workflow that runs `cargo deny`, compares the repository version with the published npm version, and opens or updates one issue on failure.
+
+### Changed
+
+- The npm wrapper skips the update check for `--version` and `--help`, so those stay instant.
+
 ## [3.0.5] - 2026-12-08
 
 ### Added

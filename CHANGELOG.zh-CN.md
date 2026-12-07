@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [3.0.6] - 2026-12-08
+
+### 新增
+
+- 新增不引入依赖的更新可见性：npm 包装脚本每天最多刷新一次已发布版本缓存（请求有界），`doctor` 输出 `update_available` 与升级提示，MCP 连接启动时在落后时打一条 warning；不自动下载或安装。
+- 新增 `scripts/bump-version.js <version>`：一次改完所有版本钉、刷新 `Cargo.lock` 并校验插件面。
+- 新增每日 `Upstream Watch` 工作流：跑 `cargo deny`、比对仓库版本与 npm 已发布版本，失败时开或更新一个 issue。
+
+### 变更
+
+- npm 包装脚本在 `--version` 与 `--help` 时跳过更新检查，保持即时返回。
+
 ## [3.0.5] - 2026-12-08
 
 ### 新增
