@@ -3,8 +3,8 @@
 One directory per observed Codex plugin version. Each directory holds the real
 launch rows that discovery has to keep understanding:
 
-- `unified-computer-use.mcp.json` — `~/.codex/plugins/cache/openai-bundled/unified-computer-use/<version>/.mcp.json`
-- `config.node_repl.toml` — the `[mcp_servers.node_repl]` section of `~/.codex/config.toml`
+- `unified-computer-use.mcp.json` — the bundled plugin cache row `plugins/cache/openai-bundled/unified-computer-use/<version>/.mcp.json`
+- `config.node_repl.toml` — the `[mcp_servers.node_repl]` section of the Codex `config.toml`
 
 ## Sanitization
 

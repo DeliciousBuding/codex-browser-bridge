@@ -289,7 +289,7 @@ fn renamed_launch_row_key_is_selected_by_runtime_identity() {
 
     // An unrelated MCP server whose key only looks like a CUA row is ignored.
     write(&json!({"mcpServers":{
-        "doris-cua":{"command":executable,"args":["-T","doris-win","remote-cua-windows.py"]},
+        "doris-cua":{"command":executable,"args":["-T","remote-host","remote-cua-launcher.py"]},
         "native-desktop":{"command":executable,"env":{"CUA_REPL_ENABLED_SURFACES":"computer"}}
     }}));
     let computer = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
