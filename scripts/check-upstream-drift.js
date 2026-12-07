@@ -176,6 +176,24 @@ function diffKeys(row, reference) {
   return { added, removed };
 }
 
+/// SemVer core comparison; a pre-release sorts below its release.
+function compareVersions(left, right) {
+  const core = (version) => {
+    const [numbers, pre] = version.split("-", 2);
+    const parts = numbers.split(".").map((part) => Number.parseInt(part, 10) || 0);
+    return { parts: [parts[0] || 0, parts[1] || 0, parts[2] || 0], pre: pre === undefined ? null : pre };
+  };
+  const a = core(left);
+  const b = core(right);
+  for (let index = 0; index < 3; index += 1) {
+    if (a.parts[index] !== b.parts[index]) return a.parts[index] < b.parts[index] ? -1 : 1;
+  }
+  if (a.pre === b.pre) return 0;
+  if (a.pre === null) return 1;
+  if (b.pre === null) return -1;
+  return a.pre < b.pre ? -1 : 1;
+}
+
 async function main() {
   const corpus = corpusRows();
   if (corpus.length === 0) {
@@ -211,10 +229,13 @@ async function main() {
     const latest = await npmLatest();
     if (latest === null) {
       notes.push(`repository version ${version}; npm latest unavailable`);
-    } else if (latest !== version) {
-      findings.push(`published npm version ${latest} differs from repository version ${version}`);
-    } else {
+    } else if (latest === version) {
       notes.push(`repository version ${version} is the published npm version`);
+    } else if (compareVersions(latest, version) > 0) {
+      findings.push(`published npm version ${latest} is newer than repository version ${version}`);
+    } else {
+      // A release in flight is ahead of the registry for a few minutes.
+      notes.push(`repository version ${version} is ahead of the published npm version ${latest}; a release is in flight or unpublished`);
     }
   }
 
@@ -224,4 +245,6 @@ async function main() {
   process.exitCode = findings.length === 0 ? 0 : 1;
 }
 
-main();
+module.exports = { compareVersions };
+
+if (require.main === module) main();
