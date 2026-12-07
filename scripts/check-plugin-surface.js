@@ -80,6 +80,12 @@ if (cursorPlugin.mcpServers !== "./mcp.json") {
 }
 
 requireVersion(serverManifest, "server.json", packageJson.version);
+// The official MCP registry rejects a description longer than 100 characters.
+if (typeof serverManifest.description === "string" && serverManifest.description.length > 100) {
+  failures.push(
+    `server.json description must be at most 100 characters for the MCP registry (${serverManifest.description.length})`
+  );
+}
 const npmPkg = (serverManifest.packages || []).find(
   (p) => p.registryType === "npm" && p.identifier === "@delicious233/codex-browser-bridge"
 );
