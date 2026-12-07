@@ -17,7 +17,7 @@ Current contracts and verification status:
 [docs/native-computer-use.md](docs/native-computer-use.md) and
 [CHANGELOG.md](CHANGELOG.md).
 
-## Delivered (`v2.0.0` – `v3.0.4`)
+## Delivered (`v2.0.0` – `v3.0.5`)
 
 - **Native-only relay (`v3.0.1`)**: `--surface native-browser` (default)
   relays the installed Codex `node_repl` Browser runtime and `--surface
@@ -46,6 +46,12 @@ Current contracts and verification status:
   draining and partial-write safety, bounded Tokio runtime shutdown, structured
   CLI errors and legacy protocol validation, native CUA entry selection and tab
   retention, and explicit receiving-host token/UI boundaries.
+- **Launch-row drift tolerance (`v3.0.5`)**: rows are selected by runtime
+  identity when the expected key is absent, stale packaged runtime roots are
+  healed in memory from the installed package, non-fatal upstream changes are
+  reported as warnings in `discover` / `doctor`, and a sanitized launch-row
+  fixture corpus plus `scripts/check-upstream-drift.js` catch drift before
+  users do.
 
 ## Next iterations
 

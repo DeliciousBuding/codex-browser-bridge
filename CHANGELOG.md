@@ -6,6 +6,8 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.5] - 2026-12-08
+
 ### Added
 
 - Added launch-row drift tolerance in `src/native/drift.rs`: when the expected `cua_repl` / `node_repl` key is absent, rows are classified by runtime markers and a single match is used; stale `WindowsApps\OpenAI.Codex_*` roots are rewritten in memory to the installed package root, preserving each value's separator style.

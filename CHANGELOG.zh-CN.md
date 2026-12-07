@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [3.0.5] - 2026-12-08
+
 ### 新增
 
 - 新增 launch row 漂移容忍（`src/native/drift.rs`）：期望的 `cua_repl` / `node_repl` 键缺失时，按运行时标记给行分类并只采用唯一匹配；已失效的 `WindowsApps\OpenAI.Codex_*` 根路径在内存里改写为当前已安装包根，并保留各值原有的分隔符风格。
