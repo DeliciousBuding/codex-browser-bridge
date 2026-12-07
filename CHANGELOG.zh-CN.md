@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 launch row 漂移容忍（`src/native/drift.rs`）：期望的 `cua_repl` / `node_repl` 键缺失时，按运行时标记给行分类并只采用唯一匹配；已失效的 `WindowsApps\OpenAI.Codex_*` 根路径在内存里改写为当前已安装包根，并保留各值原有的分隔符风格。
+- `--mode discover` 与 `--mode doctor` 新增 `bridge_version`、`codex_app_version`、`selected_key`、`protocol_untested` 与 `warnings`；MCP 连接启动时每条适配输出一条 `tracing` warning。
+- 新增脱敏的 Codex launch row 样本库 `tests/fixtures/codex/<version>/`，单测会对每个样本行做分类与选择，改名或新增必填字段在 CI 就失败，而不是在用户机器上失败。
+- 新增 `scripts/check-upstream-drift.js`：比对本机已安装的 Codex launch row 与样本库，以及仓库版本与 npm 已发布版本。
+
+### 变更
+
+- `env_vars` 的 `source` 不是 `local` 时改为记录 warning 并跳过，不再让发现失败；未知原生协议版本改为继续握手并标记 `protocol_untested`；空或缺失的 `protocolVersion` 仍然拒绝。
+- `CUA_REPL_NODE_REPL_PATH` 不是已安装可执行文件时改为 warning，不再硬失败。
+- 发现失败时列出看到的 `mcp_servers` 行及其运行时分类。
+
+### 修复
+
+- 修复按身份选行时把键名含 `cua` / `browser` 的无关 MCP server 当成原生行的问题：分类只用运行时标记，零个或多个匹配时回落到下一个来源，不猜测。
+
 ## [3.0.4] - 2026-11-29
 
 ### 新增

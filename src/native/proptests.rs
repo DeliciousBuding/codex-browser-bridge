@@ -418,27 +418,25 @@ proptest! {
             "CURL_CA_BUNDLE" => Some(" \t".into()),
             _ => None,
         });
-        if remote {
-            prop_assert!(result.unwrap_err().to_string().contains("remote"));
+        let ca_path = literal
+            .as_ref()
+            .map(|s| cwd.join(s))
+            .unwrap_or_else(|| std::env::current_dir().unwrap().join(&ambient));
+        let final_ca = if literal.is_some() {
+            ca
         } else {
-            let ca_path = literal
-                .as_ref()
-                .map(|s| cwd.join(s))
-                .unwrap_or_else(|| std::env::current_dir().unwrap().join(&ambient));
-            let final_ca = if literal.is_some() {
-                ca
-            } else {
-                "SSL_CERT_FILE"
-            };
-            let expected = BTreeMap::from([
-                (final_ca.into(), ca_path.into_os_string()),
-                (
-                    "FORWARD".into(),
-                    literal.as_ref().unwrap_or(&ambient).into(),
-                ),
-            ]);
-            prop_assert_eq!(result.unwrap(), expected);
+            "SSL_CERT_FILE"
+        };
+        let mut expected = BTreeMap::from([(final_ca.into(), ca_path.into_os_string())]);
+        // A non-local `env_vars` source is reported at discovery and skipped here;
+        // a row `env` entry with the same name is still applied.
+        if !remote || literal.is_some() {
+            expected.insert(
+                "FORWARD".into(),
+                literal.as_ref().unwrap_or(&ambient).into(),
+            );
         }
+        prop_assert_eq!(result.unwrap(), expected);
     }
 
     #[test]

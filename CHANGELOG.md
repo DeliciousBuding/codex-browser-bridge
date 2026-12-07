@@ -6,6 +6,23 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+### Added
+
+- Added launch-row drift tolerance in `src/native/drift.rs`: when the expected `cua_repl` / `node_repl` key is absent, rows are classified by runtime markers and a single match is used; stale `WindowsApps\OpenAI.Codex_*` roots are rewritten in memory to the installed package root, preserving each value's separator style.
+- Added `bridge_version`, `codex_app_version`, `selected_key`, `protocol_untested` and `warnings` to `--mode discover` and `--mode doctor`, plus one `tracing` warning per adaptation when an MCP connection starts.
+- Added a sanitized Codex launch-row fixture corpus under `tests/fixtures/codex/<version>/`; unit tests classify and select every fixture row, so a renamed key or a new required field fails in CI instead of on a user machine.
+- Added `scripts/check-upstream-drift.js`, which compares the installed Codex launch rows with the fixture corpus and the repository version with the published npm version.
+
+### Changed
+
+- An `env_vars` entry whose `source` is not `local` is now reported and skipped instead of failing discovery, and an unknown native protocol version continues with `protocol_untested` instead of failing the CLI handshake; an empty or missing `protocolVersion` is still refused.
+- A `CUA_REPL_NODE_REPL_PATH` that is not an installed executable is now a warning instead of a hard failure.
+- Discovery errors list the `mcp_servers` rows it saw together with their runtime classification.
+
+### Fixed
+
+- Fixed identity selection treating unrelated MCP servers as native rows because their key contains `cua` or `browser`; classification uses runtime markers only, and zero or several matches fall through to the next source instead of guessing.
+
 ## [3.0.4] - 2026-11-29
 
 ### Added

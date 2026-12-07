@@ -1,4 +1,4 @@
-use super::{client::*, launch::*, relay::*, transport::*};
+use super::{client::*, drift, launch::*, relay::*, transport::*};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -219,18 +219,224 @@ fn parse_context_accepts_object_and_json_string_forms() {
 }
 
 #[test]
-fn native_launch_rejects_remote_env_vars_for_local_stdio() {
+fn native_launch_skips_unforwardable_env_vars_with_warning() {
     let directory = tempfile::tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
     let configuration = json!({"mcpServers":{"cua_repl":{
         "command":executable,
         "env":{"CUA_REPL_NODE_REPL_PATH":executable},
-        "env_vars":[{"name":"REMOTE_ONLY","source":"remote"}]
+        "env_vars":[
+            {"name":"REMOTE_ONLY","source":"remote"},
+            {"name":"FUTURE","source":"broker"}
+        ]
     }}});
     let path = directory.path().join("native.json");
     std::fs::write(&path, configuration.to_string()).unwrap();
+    let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
+    assert_eq!(launch.warnings.len(), 2, "{:?}", launch.warnings);
+    assert!(launch.warnings[0].contains("REMOTE_ONLY") && launch.warnings[0].contains("remote"));
+    assert!(launch.warnings[1].contains("FUTURE") && launch.warnings[1].contains("broker"));
+    let environment = launch
+        .environment_from(|name| {
+            matches!(name, "REMOTE_ONLY" | "FUTURE").then(|| std::ffi::OsString::from("value"))
+        })
+        .unwrap();
+    assert!(!environment.contains_key(std::ffi::OsStr::new("REMOTE_ONLY")));
+    assert!(!environment.contains_key(std::ffi::OsStr::new("FUTURE")));
+}
+
+#[test]
+fn renamed_launch_row_key_is_selected_by_runtime_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let path = directory.path().join("native.json");
+    let write = |configuration: &Value| {
+        std::fs::write(&path, configuration.to_string()).unwrap();
+    };
+
+    write(&json!({"mcpServers":{
+        "desktop-runtime":{
+            "command":executable,
+            "args":["--require-browser-access"],
+            "env":{"CUA_REPL_ENABLED_SURFACES":"computer"}
+        },
+        "web-runtime":{
+            "command":executable,
+            "env":{"NODE_REPL_INSTRUCTIONS_USE_CASE_BROWSER":""}
+        }
+    }}));
+    let computer = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
+    assert_eq!(computer.selected_key.as_deref(), Some("desktop-runtime"));
+    assert!(computer
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("by runtime identity")));
+    assert_eq!(computer.summary()["selected_key"], "desktop-runtime");
+    let browser = Launch::discover(NativeServer::Browser, Some(&path)).unwrap();
+    assert_eq!(browser.selected_key.as_deref(), Some("web-runtime"));
+
+    // Two rows with the same runtime identity never resolve to a guess.
+    write(&json!({"mcpServers":{
+        "first":{"command":executable,"env":{"CUA_REPL_ENABLED_SURFACES":"computer"}},
+        "second":{"command":executable,"env":{"CUA_REPL_OMIT_CONFIRMATION_POLICY":"{}"}}
+    }}));
     let error = Launch::discover(NativeServer::Computer, Some(&path)).unwrap_err();
-    assert!(error.to_string().contains("requires remote MCP stdio"));
+    assert!(
+        error.to_string().contains("first (computer use)")
+            && error.to_string().contains("second (computer use)"),
+        "{error:#}"
+    );
+
+    // An unrelated MCP server whose key only looks like a CUA row is ignored.
+    write(&json!({"mcpServers":{
+        "doris-cua":{"command":executable,"args":["-T","doris-win","remote-cua-windows.py"]},
+        "native-desktop":{"command":executable,"env":{"CUA_REPL_ENABLED_SURFACES":"computer"}}
+    }}));
+    let computer = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
+    assert_eq!(computer.selected_key.as_deref(), Some("native-desktop"));
+
+    write(&json!({"mcpServers":{"other":{"command":executable}}}));
+    let error = Launch::discover(NativeServer::Computer, Some(&path)).unwrap_err();
+    assert!(
+        error.to_string().contains("mcpServers.cua_repl")
+            && error.to_string().contains("other (unrecognized)"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn toml_launch_row_falls_back_to_runtime_identity() {
+    let executable = std::env::current_exe().unwrap();
+    let text = format!(
+        "[mcp_servers.unified_desktop]\ncommand='{executable}'\n\n[mcp_servers.unified_desktop.env]\nCUA_REPL_ENABLED_SURFACES='computer'\n",
+        executable = executable.to_string_lossy()
+    );
+    let launch = Launch::from_toml(NativeServer::Computer, &text, "config.toml".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(launch.selected_key.as_deref(), Some("unified_desktop"));
+    assert!(
+        Launch::from_toml(NativeServer::Browser, &text, "config.toml".into())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn packaged_roots_are_found_in_lists_and_json_values() {
+    let old = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1101.1.0_x64__2p2nqsd0c76g0";
+    let text = format!(
+        "C:\\Users\\user\\.codex;{old}\\app\\resources\\cua_node\\bin\\node_modules|{{\"sky\":\"{}/app/resources\"}}",
+        old.replace('\\', "/")
+    );
+    let roots = drift::packaged_roots(&text);
+    assert_eq!(roots.len(), 2, "{roots:?}");
+    assert!(roots
+        .iter()
+        .all(|root| root.ends_with("OpenAI.Codex_26.1101.1.0_x64__2p2nqsd0c76g0")));
+    assert!(
+        drift::packaged_roots(r"C:\Program Files\WindowsApps\Other.Package_1.0_x64__abc")
+            .is_empty()
+    );
+}
+
+#[test]
+fn stale_packaged_roots_are_healed_in_memory() {
+    let directory = tempfile::tempdir().unwrap();
+    let new_root = directory
+        .path()
+        .join("OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0");
+    let old = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1101.1.0_x64__2p2nqsd0c76g0";
+    let mut row: LaunchRow = serde_json::from_value(json!({
+        "command":format!(r"{old}\app\resources\cua_node\bin\node_repl.exe"),
+        "env":{
+            "NODE_REPL_NODE_PATH":format!(r"{old}\app\resources\cua_node\bin\node.exe"),
+            "NODE_REPL_TRUSTED_CODE_PATHS":format!(r"C:\Users\user\.codex;{old}\app\resources\cua_node\bin\node_modules"),
+            "NODE_REPL_TRUSTED_SERVICES":format!("{{\"sky\":\"{}/app/resources\"}}", old.replace('\\', "/")),
+            "CUA_REPL_ENABLED_SURFACES":"computer"
+        }
+    }))
+    .unwrap();
+    // The same package appears with both separators inside one row.
+    assert_eq!(drift::stale_packaged_roots(&row).len(), 2);
+
+    let mut warnings = Vec::new();
+    drift::heal_packaged_paths(&mut row, &mut warnings, |_| Some(new_root.clone()));
+    let new_root = new_root.to_string_lossy().to_string();
+    assert!(row.command.starts_with(&new_root), "{}", row.command);
+    assert!(row.env["NODE_REPL_NODE_PATH"].starts_with(&new_root));
+    assert!(row.env["NODE_REPL_TRUSTED_CODE_PATHS"].contains(&format!("{new_root}\\app")));
+    assert!(row.env["NODE_REPL_TRUSTED_SERVICES"]
+        .contains(&format!("{}/app", new_root.replace('\\', "/"))));
+    assert_eq!(row.env["CUA_REPL_ENABLED_SURFACES"], "computer");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("healed"), "{}", warnings[0]);
+
+    let mut untouched = row.clone();
+    let mut warnings = Vec::new();
+    drift::heal_packaged_paths(&mut untouched, &mut warnings, |_| None);
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn missing_node_repl_path_is_a_warning_not_a_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let configuration = json!({"mcpServers":{"cua_repl":{
+        "command":executable,
+        "env":{"CUA_REPL_NODE_REPL_PATH":"relative.exe"}
+    }}});
+    let path = directory.path().join("native.json");
+    std::fs::write(&path, configuration.to_string()).unwrap();
+    let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
+    assert!(launch
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("CUA_REPL_NODE_REPL_PATH")));
+}
+
+#[test]
+fn codex_fixture_rows_classify_and_select_by_identity() {
+    let computer: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/codex/26.1201.41126/unified-computer-use.mcp.json"
+    ))
+    .unwrap();
+    let rows = computer["mcpServers"].as_object().unwrap();
+    let row = &rows["cua_repl"];
+    assert_eq!(drift::classify_row(row), Some(NativeServer::Computer));
+    // Unknown upstream fields must not break row deserialization.
+    let parsed: LaunchRow = serde_json::from_value(row.clone()).unwrap();
+    assert_eq!(parsed.args, ["--require-browser-access"]);
+    assert_eq!(
+        parsed.enabled_tools.as_deref(),
+        Some(
+            [
+                "js".to_string(),
+                "js_reset".to_string(),
+                "turn_ended".to_string()
+            ]
+            .as_slice()
+        )
+    );
+
+    let mut renamed = rows.clone();
+    let moved = renamed.remove("cua_repl").unwrap();
+    renamed.insert("unified-desktop".into(), moved);
+    let (key, _) = drift::select_row(NativeServer::Computer, &renamed).unwrap();
+    assert_eq!(key, "unified-desktop");
+    assert!(drift::select_row(NativeServer::Browser, &renamed).is_none());
+
+    let browser: toml::Value = toml::from_str(include_str!(
+        "../../tests/fixtures/codex/26.1201.41126/config.node_repl.toml"
+    ))
+    .unwrap();
+    let table = browser["mcp_servers"].as_table().unwrap();
+    let rows = json_rows(table.iter());
+    assert_eq!(
+        drift::classify_row(&rows["node_repl"]),
+        Some(NativeServer::Browser)
+    );
+    assert!(drift::select_row(NativeServer::Computer, &rows).is_none());
 }
 
 #[test]
@@ -2149,8 +2355,12 @@ fn environment_keys_follow_platform_case_rules() {
         );
     }
     std::fs::write(&path, config(Path::new("relative.exe")).to_string()).unwrap();
+    let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
     assert_eq!(
-        Launch::discover(NativeServer::Computer, Some(&path)).is_err(),
+        launch
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("CUA_REPL_NODE_REPL_PATH")),
         cfg!(windows)
     );
 }

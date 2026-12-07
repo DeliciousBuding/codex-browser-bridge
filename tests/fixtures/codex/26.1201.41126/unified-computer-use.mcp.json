@@ -1,0 +1,56 @@
+{
+  "mcpServers": {
+    "cua_repl": {
+      "command": "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_repl.exe",
+      "args": [
+        "--require-browser-access"
+      ],
+      "enabled": true,
+      "enabled_tools": [
+        "js",
+        "js_reset",
+        "turn_ended"
+      ],
+      "omit_tools_from": [
+        "code_mode",
+        "deferred"
+      ],
+      "startup_timeout_sec": 120,
+      "tools": {
+        "js": {
+          "output_token_limit": 25000
+        }
+      },
+      "env_vars": [
+        "BROWSER_USE_ACCESS_EXECUTOR_ID",
+        "BROWSER_USE_ACCESS_PIPE_PATH",
+        "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
+        "CODEX_WINDOWS_REGISTERED_CORE"
+      ],
+      "env": {
+        "NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS": "1000",
+        "NODE_REPL_NODE_MODULE_DIRS": "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_modules",
+        "NODE_REPL_NODE_PATH": "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node.exe",
+        "NODE_REPL_TRUSTED_CODE_PATHS": "C:\\Users\\user\\.codex;C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_modules",
+        "CODEX_HOME": "C:\\Users\\user\\.codex",
+        "BROWSER_USE_AVAILABLE_BACKENDS": "chrome,iab,mcpapps",
+        "BROWSER_USE_TINYSKY_ENABLED": "1",
+        "NODE_REPL_INSTRUCTIONS_USE_CASE_BROWSER": "<reduced upstream prose>",
+        "NODE_REPL_INSTRUCTIONS_USE_CASE_CHROME": "<reduced upstream prose>",
+        "BROWSER_USE_CODEX_APP_BUILD_FLAVOR": "prod",
+        "BROWSER_USE_CODEX_APP_VERSION": "26.1201.41126",
+        "NODE_REPL_TRUSTED_SERVICES": "{\"browser\":\"@oai/browser-desktop/service\",\"sky\":\"@oai/sky/service\"}",
+        "SKY_CUA_NATIVE_PIPE": "1",
+        "SKY_CUA_NATIVE_PIPE_DIRECTORY": "\\\\.\\pipe\\codex-computer-use-00000000-0000-0000-0000-000000000000",
+        "CODEX_CLI_PATH": "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe",
+        "NODE_REPL_UNTRUSTED_ENV_ALLOWLIST": "CODEX_WINDOWS_REGISTERED_CORE,CUA_REPL_OMIT_CONFIRMATION_POLICY,CUA_REPL_CONFIRMATION_POLICY_CONFIG,CUA_REPL_ENABLED_SURFACES,CUA_REPL_BROWSER_ENV",
+        "NODE_REPL_LAZY_TRUSTED_WORKER": "0",
+        "CUA_REPL_CONFIRMATION_POLICY_CONFIG": "{\"dot_captcha_on\":\"<reduced upstream prose>\",\"dot_captcha_off\":\"<reduced upstream prose>\"}",
+        "CUA_REPL_OMIT_CONFIRMATION_POLICY": "{\"aeon\":false}",
+        "CUA_REPL_ENABLED_SURFACES": "browser,computer",
+        "NODE_REPL_JS_BANNER": "await import(\"@oai/cua/tinyskyAlt\");\r\n",
+        "NODE_REPL_TOOL_OVERRIDES": "{\"server_instructions\":\"UI automation through cua_repl using the initialized cua API.\",\"tools\":{\"js\":{\"description\":\"<reduced upstream prose>\"},\"js_reset\":{\"description\":\"<reduced upstream prose>\"}}}"
+      }
+    }
+  }
+}

@@ -73,6 +73,7 @@ src/
   lib.rs        模块声明
   native/mod.rs        子模块声明与公共入口导出
   native/launch.rs     launch row 发现、命令解析与环境策略
+  native/drift.rs      上游漂移容忍：按运行时身份选行、失效打包路径内存改写
   native/transport.rs  worker 进程树、stdio 帧读写与缓冲上限
   native/relay.rs      全双工 MCP 转发、调用关联与 turn 清理
   native/client.rs     CLI、目录查询与 doctor
@@ -82,7 +83,7 @@ src/
   logging.rs    日志初始化
 tests/
   native_process.rs  自有进程树集成测试
-  fixtures/          mock native worker
+  fixtures/          mock native worker 与各版本真实 launch row 样本（`codex/<version>/`）
 ```
 
 ## 分支策略

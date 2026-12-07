@@ -2,6 +2,7 @@
 //! No app objects, input engine, permissions, or screenshots are reimplemented.
 
 mod client;
+mod drift;
 mod launch;
 mod relay;
 mod transport;

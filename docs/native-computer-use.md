@@ -285,6 +285,35 @@ tabs stay open unless closed. Deliverable/handoff marks apply to the current
 turn. Process-tree termination alone does not prove external tabs or physical
 held input have been cleaned up.
 
+## Launch-row drift tolerance
+
+Codex renames launch-row keys, adds environment keys and relocates its packaged
+runtime between releases, so discovery treats upstream details as inputs rather
+than invariants:
+
+- The expected `cua_repl` / `node_repl` key always wins. When it is absent, rows
+  are classified by runtime markers (`CUA_REPL_*`, `NODE_REPL_JS_BANNER`,
+  `NODE_REPL_TOOL_OVERRIDES`, `--require-browser-access` for Computer Use;
+  `NODE_REPL_INSTRUCTIONS_USE_CASE_BROWSER` / `_CHROME` and
+  `BROWSER_USE_ACCESS_*` for Browser Use). Row keys are never used for
+  classification, because unrelated MCP servers can be named `*-cua`. A single
+  match is used and reported; zero or several matches fall through to the next
+  source instead of guessing.
+- Packaged roots such as `C:\Program Files\WindowsApps\OpenAI.Codex_<version>`
+  that no longer exist are rewritten in memory to the installed package root
+  read from the current user's AppModel repository, preserving each value's
+  separator style. Upstream caches and configs are never written.
+- A non-`local` `env_vars` source, an unknown native protocol version and a
+  `CUA_REPL_NODE_REPL_PATH` that is not an installed executable are warnings,
+  not failures. An empty or missing `protocolVersion` is still refused.
+
+Every adaptation appears in the `warnings` array of `--mode discover` and
+`--mode doctor`, which also report `bridge_version`, `codex_app_version`,
+`selected_key` and `protocol_untested`. An MCP connection logs one `tracing`
+warning per adaptation at startup. `scripts/check-upstream-drift.js` compares
+the installed launch rows with `tests/fixtures/codex/<version>/` and the
+repository version with the published npm version.
+
 ## Verification status
 
 Native reference: `cua-repl` 0.1.5 / Sky 0.7.21 and Codex host source

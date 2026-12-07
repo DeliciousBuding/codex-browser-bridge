@@ -373,6 +373,9 @@ pub(super) fn noninteractive_reply(row: &Value, unavailable: &str) -> Option<Val
 /// The external MCP host owns handshake negotiation, pagination traversal,
 /// interactive elicitation prompts, and client request deadlines.
 pub async fn run_mcp(launch: Launch) -> Result<()> {
+    for warning in &launch.warnings {
+        tracing::warn!(target: "codex-browser-bridge", "{warning}");
+    }
     let tools = launch.tool_policy();
     let (mut process, output, input) = OwnedProcess::spawn(&launch)?;
     let mut native = JsonTransport::new(output, input);

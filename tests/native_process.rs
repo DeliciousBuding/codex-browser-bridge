@@ -714,16 +714,18 @@ with subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIP
 }
 
 #[test]
-fn native_cli_checks_initialize_protocol_before_sending_initialized() {
-    for (version, supported) in [
-        ("2024-11-05", true),
-        ("2025-03-26", true),
-        ("2025-06-18", true),
-        ("2025-11-25", true),
-        ("2026-07-28", false),
-        ("2099-01-01", false),
-        ("", false),
-        ("<missing>", false),
+fn native_cli_reports_untested_protocol_versions_without_refusing_them() {
+    // `true` marks a version inside the tested set; unknown non-empty
+    // versions continue with a warning, malformed ones are still refused.
+    for (version, tested, accepted) in [
+        ("2024-11-05", true, true),
+        ("2025-03-26", true, true),
+        ("2025-06-18", true, true),
+        ("2025-11-25", true, true),
+        ("2026-07-28", false, true),
+        ("2099-01-01", false, true),
+        ("", false, false),
+        ("<missing>", false, false),
     ] {
         let fixture = Fixture::new();
         let output = run_output(
@@ -735,7 +737,7 @@ fn native_cli_checks_initialize_protocol_before_sending_initialized() {
         );
         assert_eq!(
             output.status.success(),
-            supported,
+            accepted,
             "{version}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -744,16 +746,29 @@ fn native_cli_checks_initialize_protocol_before_sending_initialized() {
             frames
                 .iter()
                 .any(|frame| frame["method"] == "notifications/initialized"),
-            supported
+            accepted
         );
         assert_eq!(
             frames.iter().any(|frame| frame["method"] == "tools/list"),
-            supported
+            accepted
         );
         assert_eq!(
             frames[0]["params"]["capabilities"]["elicitation"],
             json!({"form":{}})
         );
+        if accepted {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["protocol_untested"], !tested, "{version}: {report}");
+            assert_eq!(
+                report["warnings"]
+                    .as_array()
+                    .is_some_and(|warnings| warnings.iter().any(|warning| warning
+                        .as_str()
+                        .is_some_and(|warning| warning.contains("outside the tested set")))),
+                !tested,
+                "{version}: {report}"
+            );
+        }
         fixture.assert_processes_exited();
     }
 }

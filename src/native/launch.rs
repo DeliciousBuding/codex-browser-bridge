@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -8,6 +8,38 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+
+use super::drift;
+
+pub(super) fn json_rows<'a>(
+    rows: impl Iterator<Item = (&'a String, &'a toml::Value)>,
+) -> Map<String, Value> {
+    rows.filter_map(|(key, row)| serde_json::to_value(row).ok().map(|row| (key.clone(), row)))
+        .collect()
+}
+
+fn describe_rows(rows: &Map<String, Value>) -> String {
+    let described = drift::describe_rows(rows);
+    if described.is_empty() {
+        "none".to_string()
+    } else {
+        described.join(", ")
+    }
+}
+
+fn describe_config_rows(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|document| {
+            document
+                .get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .map(|table| json_rows(table.iter()))
+        })
+        .map(|rows| describe_rows(&rows))
+        .unwrap_or_else(|| "unreadable".to_string())
+}
 
 pub(super) const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -123,29 +155,29 @@ impl NativeServer {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct LaunchRow {
-    command: String,
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LaunchRow {
+    pub(super) command: String,
     #[serde(default)]
-    args: Vec<String>,
+    pub(super) args: Vec<String>,
     #[serde(default)]
-    env: BTreeMap<String, String>,
+    pub(super) env: BTreeMap<String, String>,
     #[serde(default)]
-    env_vars: Vec<NativeEnvVar>,
+    pub(super) env_vars: Vec<NativeEnvVar>,
     #[serde(default)]
-    cwd: Option<PathBuf>,
+    pub(super) cwd: Option<PathBuf>,
     #[serde(default)]
-    enabled: Option<bool>,
+    pub(super) enabled: Option<bool>,
     #[serde(default)]
-    startup_timeout_sec: Option<f64>,
+    pub(super) startup_timeout_sec: Option<f64>,
     #[serde(default)]
-    startup_timeout_ms: Option<u64>,
+    pub(super) startup_timeout_ms: Option<u64>,
     #[serde(default)]
-    tool_timeout_sec: Option<f64>,
+    pub(super) tool_timeout_sec: Option<f64>,
     #[serde(default)]
-    enabled_tools: Option<Vec<String>>,
+    pub(super) enabled_tools: Option<Vec<String>>,
     #[serde(default)]
-    disabled_tools: Option<Vec<String>>,
+    pub(super) disabled_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +203,11 @@ pub struct Launch {
     pub tool_timeout_sec: Option<f64>,
     pub enabled_tools: Option<Vec<String>>,
     pub disabled_tools: Option<Vec<String>>,
+    /// Non-fatal upstream drift observed while discovering this launch row.
+    pub warnings: Vec<String>,
+    /// Key the row was selected under; differs from the expected key when the
+    /// row was matched by runtime identity.
+    pub selected_key: Option<String>,
 }
 
 impl Launch {
@@ -190,12 +227,16 @@ impl Launch {
         if native_config.is_file() {
             let text = std::fs::read_to_string(&native_config)
                 .context("read Codex native configuration")?;
-            if let Some(launch) = Self::from_toml(server, &text, native_config)? {
+            if let Some(launch) = Self::from_toml(server, &text, native_config.clone())? {
                 return Ok(launch);
             }
         }
         if matches!(server, NativeServer::Browser) {
-            bail!("native node_repl launch configuration unavailable; configure [mcp_servers.node_repl] in Codex or pass --native-config <MCP JSON>");
+            bail!(
+                "native node_repl launch configuration unavailable in {} (mcp_servers rows: {}); configure [mcp_servers.node_repl] in Codex or pass --native-config <MCP JSON>",
+                native_config.display(),
+                describe_config_rows(&native_config)
+            );
         }
         let cache = home.join("plugins/cache/openai-bundled/unified-computer-use");
         if let Some((version, path)) = newest_plugin_file(&cache, Path::new(".mcp.json")) {
@@ -205,7 +246,11 @@ impl Launch {
             };
             return Self::read(server, &path, source);
         }
-        bail!("installed native cua_repl launch configuration unavailable; start the native app or pass --native-config <MCP JSON>");
+        bail!(
+            "installed native cua_repl launch configuration unavailable (mcp_servers rows in {}: {}); start the native app or pass --native-config <MCP JSON>",
+            native_config.display(),
+            describe_config_rows(&native_config)
+        );
     }
 
     pub(super) fn from_toml(
@@ -226,39 +271,88 @@ impl Launch {
                 line.map(|n| format!(" at line {n}")).unwrap_or_default()
             )
         })?;
-        let Some(row) = document
-            .get("mcp_servers")
-            .and_then(|v| v.get(server.name()))
-        else {
+        let Some(table) = document.get("mcp_servers").and_then(toml::Value::as_table) else {
             return Ok(None);
         };
-        // TOML supports nonfinite floats. Preserve them for timeout validation, and
-        // keep serde's source values out of diagnostics for ill-typed config rows.
-        let row = row.clone().try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "invalid native {} launch row in Codex configuration TOML",
-                server.name()
-            )
+        if let Some(row) = table.get(server.name()) {
+            // TOML supports nonfinite floats. Preserve them for timeout validation, and
+            // keep serde's source values out of diagnostics for ill-typed config rows.
+            let row = row.clone().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid native {} launch row in Codex configuration TOML",
+                    server.name()
+                )
+            })?;
+            let mut launch = Self::from_row(server, row, ConfigSource::CodexConfigToml { path })?;
+            launch.selected_key = Some(server.name().to_string());
+            return Ok(Some(launch));
+        }
+        let rows = json_rows(table.iter());
+        Self::from_rows(server, &rows, ConfigSource::CodexConfigToml { path })
+    }
+
+    /// Select a row by runtime identity when the expected key is absent.
+    fn from_rows(
+        server: NativeServer,
+        rows: &Map<String, Value>,
+        config_source: ConfigSource,
+    ) -> Result<Option<Self>> {
+        let Some((key, row)) = drift::select_row(server, rows) else {
+            return Ok(None);
+        };
+        let row: LaunchRow = serde_json::from_value(row).map_err(|_| {
+            anyhow::anyhow!("invalid native {} launch row '{}'", server.name(), key)
         })?;
-        Self::from_row(server, row, ConfigSource::CodexConfigToml { path }).map(Some)
+        let mut launch = Self::from_row(server, row, config_source)?;
+        launch.selected_key = Some(key.clone());
+        launch.warnings.push(format!(
+            "native launch row key '{}' is absent; selected '{}' by runtime identity",
+            server.name(),
+            key
+        ));
+        Ok(Some(launch))
     }
 
     fn read(server: NativeServer, path: &Path, source: ConfigSource) -> Result<Self> {
         let text = std::fs::read_to_string(path).context("read native MCP configuration")?;
         let document: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
-        let row = document
+        let rows = document
             .get("mcpServers")
-            .and_then(|table| table.get(server.name()))
-            .with_context(|| {
-                format!(
-                    "native configuration must contain mcpServers.{}",
-                    server.name()
-                )
-            })?;
-        Self::from_row(server, serde_json::from_value(row.clone())?, source)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(row) = rows.get(server.name()) {
+            let row: LaunchRow = serde_json::from_value(row.clone())
+                .map_err(|_| anyhow::anyhow!("invalid native {} launch row", server.name()))?;
+            let mut launch = Self::from_row(server, row, source)?;
+            launch.selected_key = Some(server.name().to_string());
+            return Ok(launch);
+        }
+        Self::from_rows(server, &rows, source)?.with_context(|| {
+            format!(
+                "native configuration must contain mcpServers.{} (rows: {})",
+                server.name(),
+                describe_rows(&rows)
+            )
+        })
     }
 
-    fn from_row(server: NativeServer, row: LaunchRow, config_source: ConfigSource) -> Result<Self> {
+    fn from_row(
+        server: NativeServer,
+        mut row: LaunchRow,
+        config_source: ConfigSource,
+    ) -> Result<Self> {
+        let mut warnings = Vec::new();
+        for env_var in &row.env_vars {
+            if let Some(source) = env_var.source().filter(|source| *source != "local") {
+                warnings.push(format!(
+                    "ignoring env_vars entry '{}' with source '{}'; local stdio cannot forward it",
+                    env_var.name(),
+                    source
+                ));
+            }
+        }
+        drift::heal_packaged_paths(&mut row, &mut warnings, drift::default_root_resolver);
         let launch = Self {
             server,
             config_source,
@@ -273,11 +367,13 @@ impl Launch {
             tool_timeout_sec: row.tool_timeout_sec,
             enabled_tools: row.enabled_tools,
             disabled_tools: row.disabled_tools,
+            warnings,
+            selected_key: None,
         };
         launch.validated()
     }
 
-    fn validated(self) -> Result<Self> {
+    fn validated(mut self) -> Result<Self> {
         if self.enabled == Some(false) {
             bail!(
                 "native {} launch configuration is disabled",
@@ -296,7 +392,10 @@ impl Launch {
             if let Some(repl) = env_value(&environment, "CUA_REPL_NODE_REPL_PATH") {
                 let repl = Path::new(repl);
                 if !repl.is_absolute() || !repl.is_file() {
-                    bail!("native NodeREPL executable unavailable");
+                    self.warnings.push(format!(
+                        "CUA_REPL_NODE_REPL_PATH '{}' is not an installed executable; the native runtime may fail to start",
+                        repl.display()
+                    ));
                 }
             }
         }
@@ -319,15 +418,10 @@ impl Launch {
             .collect::<BTreeMap<_, _>>();
 
         for env_var in &self.env_vars {
-            match env_var.source() {
-                None | Some("local") => {}
-                Some("remote") => bail!(
-                    "env_vars entry '{}' uses source 'remote', which requires remote MCP stdio",
-                    env_var.name()
-                ),
-                Some(source) => {
-                    bail!("unsupported env_vars source '{source}'; expected 'local' or 'remote'")
-                }
+            // Sources other than `local` cannot be honored over local stdio;
+            // discovery already reported them as warnings.
+            if !matches!(env_var.source(), None | Some("local")) {
+                continue;
             }
             if is_non_inheritable_env_var(env_var.name()) || is_ca_env_var(env_var.name()) {
                 continue;
@@ -433,7 +527,8 @@ impl Launch {
     pub fn summary(&self) -> Value {
         let mut out = json!({
             "surface":self.server.surface(),"status":"launch_configuration_found",
-            "config_source":self.config_source,"command":self.command,"args":self.args,"cwd":self.cwd,
+            "config_source":self.config_source,"selected_key":self.selected_key,
+            "command":self.command,"args":self.args,"cwd":self.cwd,
             "env_keys":self.env.keys().collect::<Vec<_>>(),
             "env_vars":self.env_vars.iter().map(NativeEnvVar::name).collect::<Vec<_>>(),
             "enabled":self.enabled.unwrap_or(true),
@@ -441,6 +536,7 @@ impl Launch {
             "tool_timeout":self.tool_timeout().ok(),
             "enabled_tools":self.enabled_tools,
             "disabled_tools":self.disabled_tools,
+            "warnings":self.warnings,
             "live_support":"not established by discovery"
         });
         if matches!(self.server, NativeServer::Browser) {

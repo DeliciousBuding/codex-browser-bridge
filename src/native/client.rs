@@ -21,6 +21,7 @@ pub(super) struct Worker<R, W> {
     native: JsonTransport<R, W>,
     process: Option<OwnedProcess>,
     protocol: Option<String>,
+    protocol_untested: bool,
     turns: TurnTracker,
     next_id: u64,
     pending_ending: Option<Ending>,
@@ -81,6 +82,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
             native,
             process,
             protocol: None,
+            protocol_untested: false,
             turns: TurnTracker::new(),
             next_id: 0,
             pending_ending: None,
@@ -110,9 +112,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
             .get("protocolVersion")
             .and_then(Value::as_str)
             .context("native initialize response missing protocolVersion")?;
-        if !CLI_PROTOCOL_VERSIONS.contains(&protocol) {
-            bail!("native CLI does not support MCP protocol version '{protocol}'; use an MCP host supporting that lifecycle");
+        if protocol.is_empty() {
+            bail!("native initialize response has an empty protocolVersion");
         }
+        // An unknown version is upstream drift, not a reason to refuse the
+        // handshake: JSON-RPC framing is unchanged and doctor reports it.
+        self.protocol_untested = !CLI_PROTOCOL_VERSIONS.contains(&protocol);
         self.protocol = Some(protocol.to_string());
         self.write_failed = true;
         self.native
@@ -295,14 +300,28 @@ pub async fn run_doctor(launch: Launch) -> Result<()> {
         _ = shutdown_signal() => Err(anyhow::anyhow!("native doctor interrupted")),
     };
     let protocol = worker.protocol.clone();
+    let untested = worker.protocol_untested;
     let cleanup = worker.close("Stop").await;
     let tools = finish(tools, cleanup)?;
+    let mut warnings = launch.warnings.clone();
+    if untested {
+        if let Some(protocol) = &protocol {
+            warnings.push(format!(
+                "native protocol version '{protocol}' is outside the tested set ({})",
+                CLI_PROTOCOL_VERSIONS.join(", ")
+            ));
+        }
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
+            "bridge_version": env!("CARGO_PKG_VERSION"),
+            "codex_app_version": launch.env.get("BROWSER_USE_CODEX_APP_VERSION"),
             "launch": launch.summary(),
             "protocol": protocol,
+            "protocol_untested": untested,
             "tools": tools.iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>(),
+            "warnings": warnings,
             "status": "native_mcp_connected",
             "cleanup_confirmed": true
         }))?
