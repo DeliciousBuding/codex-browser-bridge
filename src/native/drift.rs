@@ -6,7 +6,7 @@
 //! identity when the expected key is absent, and stale packaged paths are
 //! healed in memory. Upstream caches are never rewritten.
 
-use super::launch::{plugin_version_key, LaunchRow, NativeServer};
+use super::launch::{LaunchRow, NativeServer};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -423,7 +423,7 @@ pub(super) fn installed_package_root(family: &str) -> Option<PathBuf> {
             if !root.is_dir() {
                 continue;
             }
-            let version = plugin_version_key(&name).1;
+            let version = super::launch::plugin_version_key(&name).1;
             if best.as_ref().is_none_or(|(current, _)| version > *current) {
                 best = Some((version, root));
             }

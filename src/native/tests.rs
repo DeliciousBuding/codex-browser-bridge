@@ -342,12 +342,9 @@ fn packaged_roots_are_found_in_lists_and_json_values() {
 
 #[test]
 fn stale_packaged_roots_are_healed_in_memory() {
-    let directory = tempfile::tempdir().unwrap();
-    let new_root = directory
-        .path()
-        .join("OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0");
     let old = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1101.1.0_x64__2p2nqsd0c76g0";
-    let mut row: LaunchRow = serde_json::from_value(json!({
+    let new = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0";
+    let row_value = json!({
         "command":format!(r"{old}\app\resources\cua_node\bin\node_repl.exe"),
         "env":{
             "NODE_REPL_NODE_PATH":format!(r"{old}\app\resources\cua_node\bin\node.exe"),
@@ -355,26 +352,44 @@ fn stale_packaged_roots_are_healed_in_memory() {
             "NODE_REPL_TRUSTED_SERVICES":format!("{{\"sky\":\"{}/app/resources\"}}", old.replace('\\', "/")),
             "CUA_REPL_ENABLED_SURFACES":"computer"
         }
-    }))
-    .unwrap();
+    });
+    let mut row: LaunchRow = serde_json::from_value(row_value.clone()).unwrap();
     // The same package appears with both separators inside one row.
     assert_eq!(drift::stale_packaged_roots(&row).len(), 2);
 
     let mut warnings = Vec::new();
-    drift::heal_packaged_paths(&mut row, &mut warnings, |_| Some(new_root.clone()));
-    let new_root = new_root.to_string_lossy().to_string();
-    assert!(row.command.starts_with(&new_root), "{}", row.command);
-    assert!(row.env["NODE_REPL_NODE_PATH"].starts_with(&new_root));
-    assert!(row.env["NODE_REPL_TRUSTED_CODE_PATHS"].contains(&format!("{new_root}\\app")));
+    drift::heal_packaged_paths(&mut row, &mut warnings, |_| Some(PathBuf::from(new)));
+    // Every value keeps the separator style it already used.
+    assert!(
+        row.command
+            .contains(r"OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0\app"),
+        "{}",
+        row.command
+    );
+    assert!(row.env["NODE_REPL_NODE_PATH"]
+        .contains(r"OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0\app"));
+    assert!(row.env["NODE_REPL_TRUSTED_CODE_PATHS"]
+        .contains(r"OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0\app"));
     assert!(row.env["NODE_REPL_TRUSTED_SERVICES"]
-        .contains(&format!("{}/app", new_root.replace('\\', "/"))));
+        .contains("OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0/app"));
+    assert!(!row.command.contains("26.1101.1.0"));
     assert_eq!(row.env["CUA_REPL_ENABLED_SURFACES"], "computer");
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("healed"), "{}", warnings[0]);
 
-    let mut untouched = row.clone();
+    // Without an installed replacement the row stays untouched and says why.
+    let mut untouched: LaunchRow = serde_json::from_value(row_value).unwrap();
     let mut warnings = Vec::new();
     drift::heal_packaged_paths(&mut untouched, &mut warnings, |_| None);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("no longer exists"), "{}", warnings[0]);
+    assert!(untouched.command.contains("26.1101.1.0"));
+
+    // A row without packaged roots is left alone.
+    let mut plain: LaunchRow =
+        serde_json::from_value(json!({"command": std::env::current_exe().unwrap()})).unwrap();
+    let mut warnings = Vec::new();
+    drift::heal_packaged_paths(&mut plain, &mut warnings, |_| None);
     assert!(warnings.is_empty());
 }
 
