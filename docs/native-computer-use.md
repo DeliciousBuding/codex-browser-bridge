@@ -205,6 +205,16 @@ Application approval uses bidirectional MCP form elicitation
 responses, persistence metadata, progress notifications, and image blocks. The
 connected MCP host must support MCP elicitation to approve new applications.
 
+The installed runtime scopes an application approval to the session: its
+elicitation metadata carries `persist: ["session"]`, or
+`["session", "always"]` when the native helper allows a persistent grant, and
+the runtime refuses an `always` answer when the helper did not allow one. The
+approved application travels per request in the turn metadata
+(`x-oai-cua-approved-app`) whose `session_id` and `turn_id` the bridge
+generates per connection. A new connection is therefore a new session with no
+grants, and a longer-lived worker would not change that. The relay never
+answers an approval on the host's behalf.
+
 When a `tools/call` request omits Codex correlation metadata, the bridge fills in
 `_meta.callId`, `_meta["x-codex-turn-metadata"]` (`session_id` and `turn_id`),
 `_meta.sessionId`, and `_meta.threadId` (preferring `thread_id` when supplied).
