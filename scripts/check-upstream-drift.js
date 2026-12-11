@@ -62,7 +62,9 @@ function npmLatest() {
       }
       let body = "";
       response.setEncoding("utf8");
-      response.on("data", (chunk) => (body += chunk));
+      response.on("data", (chunk) => {
+        body += chunk;
+      });
       response.on("end", () => {
         try {
           resolve(JSON.parse(body).version || null);
@@ -76,89 +78,238 @@ function npmLatest() {
   });
 }
 
-// Minimal TOML scan: section headers plus key names, which is all a launch-row
-// shape signature needs. Values are never printed.
+// One launch row reduced to its shape: key names, the array contents that
+// define the exposed surface, and the launcher file name. The shape is only
+// compared, never printed; diagnostics name the fields that differ.
+function emptyRow() {
+  return {
+    fields: [],
+    command: null,
+    args: [],
+    env: [],
+    env_vars: [],
+    enabled_tools: null,
+    disabled_tools: null,
+  };
+}
+
+const SCALAR_FIELDS = [
+  "cwd",
+  "enabled",
+  "startup_timeout_sec",
+  "startup_timeout_ms",
+  "tool_timeout_sec",
+];
+
+function strings(value) {
+  const out = [];
+  for (const match of value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)) {
+    out.push(match[1] ?? match[2]);
+  }
+  return out;
+}
+
+function envVars(value) {
+  const out = [];
+  for (const match of value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|\{([^}]*)\}/g)) {
+    if (match[3] === undefined) {
+      out.push({ name: match[1] ?? match[2], source: null });
+      continue;
+    }
+    const name = /(?:^|,)\s*name\s*=\s*["']([^"']*)["']/.exec(match[3]);
+    if (!name) continue;
+    const source = /(?:^|,)\s*source\s*=\s*["']([^"']*)["']/.exec(match[3]);
+    out.push({ name: name[1], source: source ? source[1] : null });
+  }
+  return out;
+}
+
+function commandBase(command) {
+  if (typeof command !== "string" || command === "") return null;
+  return command.split(/[\\/]/).pop();
+}
+
+function jsonRow(row) {
+  const shape = emptyRow();
+  if (!row || typeof row !== "object") return shape;
+  if (typeof row.command === "string") {
+    shape.fields.push("command");
+    shape.command = commandBase(row.command);
+  }
+  for (const field of SCALAR_FIELDS) {
+    if (row[field] !== undefined) shape.fields.push(field);
+  }
+  shape.args = Array.isArray(row.args)
+    ? row.args.filter((arg) => typeof arg === "string")
+    : [];
+  shape.env = Object.keys(row.env && typeof row.env === "object" ? row.env : {});
+  shape.env_vars = (Array.isArray(row.env_vars) ? row.env_vars : [])
+    .map((entry) =>
+      typeof entry === "string"
+        ? { name: entry, source: null }
+        : { name: entry && entry.name, source: (entry && entry.source) ?? null }
+    )
+    .filter((entry) => typeof entry.name === "string");
+  for (const field of ["enabled_tools", "disabled_tools"]) {
+    if (Array.isArray(row[field])) shape[field] = row[field].filter((tool) => typeof tool === "string");
+  }
+  return shape;
+}
+
+// Drop a trailing comment and count the net bracket depth, ignoring `#` and
+// brackets inside quoted strings.
+function scanLine(line) {
+  let quote = null;
+  let depth = 0;
+  let cut = line.length;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === "\\" && quote === '"') index += 1;
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "#") {
+      cut = index;
+      break;
+    } else if (char === "[" || char === "{") {
+      depth += 1;
+    } else if (char === "]" || char === "}") {
+      depth -= 1;
+    }
+  }
+  return { text: line.slice(0, cut), depth };
+}
+
+// Arrays and inline tables may span several lines; join them into one
+// logical line so a value is never split across the scan.
+function logicalLines(text) {
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    let { text: line, depth } = scanLine(lines[index]);
+    while (depth > 0 && index + 1 < lines.length) {
+      index += 1;
+      const next = scanLine(lines[index]);
+      line += ` ${next.text}`;
+      depth += next.depth;
+    }
+    out.push(line.trim());
+  }
+  return out;
+}
+
+// Minimal TOML scan of `[mcp_servers.*]` tables. Multi-line strings are not
+// supported; launch rows do not use them.
 function tomlRows(text) {
   const rows = new Map();
   let section = null;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    const header = line.match(/^\[([^\]]+)\]$/);
+  for (const line of logicalLines(text)) {
+    const header = /^\[([^\]]+)\]$/.exec(line);
     if (header) {
       section = header[1];
       continue;
     }
     if (!section || !section.startsWith("mcp_servers.")) continue;
-    const key = line.match(/^([A-Za-z0-9_.-]+)\s*=/);
+    const key = /^([A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(line);
     if (!key) continue;
     const [, server, sub] = section.split(".");
-    if (!rows.has(server)) rows.set(server, { env: {}, env_vars: [] });
+    if (!rows.has(server)) rows.set(server, emptyRow());
     const row = rows.get(server);
+    const [, name, value] = key;
     if (sub === "env") {
-      row.env[key[1]] = "";
-    } else if (sub === undefined && key[1] === "env_vars") {
-      row.env_vars = (line.match(/"([^"]+)"/g) || []).map((item) => item.slice(1, -1));
-    } else if (sub === undefined && key[1] === "args") {
-      row.args = (line.match(/"([^"]+)"/g) || []).map((item) => item.slice(1, -1));
+      row.env.push(name);
+    } else if (sub !== undefined) {
+      continue;
+    } else if (name === "env" && value.startsWith("{")) {
+      for (const match of value.matchAll(/([A-Za-z0-9_.-]+)\s*=/g)) row.env.push(match[1]);
+    } else if (name === "env_vars") {
+      row.env_vars = envVars(value);
+    } else if (name === "args") {
+      row.args = strings(value);
+    } else if (name === "enabled_tools" || name === "disabled_tools") {
+      row[name] = strings(value);
+    } else if (name === "command") {
+      row.fields.push(name);
+      row.command = commandBase(strings(value)[0]);
+    } else if (SCALAR_FIELDS.includes(name)) {
+      row.fields.push(name);
     }
   }
   return rows;
 }
 
-function signature(row) {
-  const env = Object.keys((row && row.env) || {}).sort();
-  const envVars = (Array.isArray(row && row.env_vars) ? row.env_vars : [])
-    .map((entry) => (typeof entry === "string" ? entry : entry && entry.name))
-    .filter(Boolean)
-    .sort();
-  const args = (Array.isArray(row && row.args) ? row.args : []).slice().sort();
-  return JSON.stringify({ env, envVars, args });
+function signature(entry) {
+  const row = entry.row;
+  const tools = (list) => (list ? list.slice().sort() : null);
+  return JSON.stringify({
+    key: entry.key,
+    fields: row.fields.slice().sort(),
+    command: row.command,
+    args: row.args,
+    env: row.env.slice().sort(),
+    envVars: row.env_vars.map((entry) => `${entry.name}=${entry.source ?? ""}`).sort(),
+    enabledTools: tools(row.enabled_tools),
+    disabledTools: tools(row.disabled_tools),
+  });
 }
 
 function isNativeRow(row) {
-  return Object.keys((row && row.env) || {}).some((key) =>
-    /^(CUA_REPL_|NODE_REPL_|BROWSER_USE_|SKY_CUA_)/.test(key)
+  return (
+    row.env.some((key) => /^(CUA_REPL_|NODE_REPL_|BROWSER_USE_|SKY_CUA_)/.test(key)) ||
+    row.env_vars.some((entry) => entry.name.startsWith("BROWSER_USE_ACCESS_")) ||
+    row.args.includes("--require-browser-access")
   );
 }
 
-function collectRows(base, describe) {
+function rowsFromFile(full, source) {
   const rows = [];
-  const walk = (dir, depth) => {
-    for (const entry of listDir(dir)) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (depth < 2) walk(full, depth + 1);
-        continue;
-      }
-      const source = `${describe(path.relative(base, dir).split(path.sep).join("/"))}/${entry.name}`;
-      if (entry.name === ".mcp.json" || entry.name.endsWith(".mcp.json")) {
-        const document = readJson(full);
-        for (const [key, row] of Object.entries((document && document.mcpServers) || {})) {
-          rows.push({ source, key, row });
-        }
-      } else if (entry.name.endsWith(".toml")) {
-        const text = readText(full);
-        if (text === null) continue;
-        for (const [key, row] of tomlRows(text)) {
-          rows.push({ source, key, row });
-        }
-      }
+  const name = path.basename(full);
+  if (name === ".mcp.json" || name.endsWith(".mcp.json")) {
+    const document = readJson(full);
+    for (const [key, row] of Object.entries((document && document.mcpServers) || {})) {
+      rows.push({ source, key, row: jsonRow(row) });
     }
-  };
-  walk(base, 0);
+  } else if (name.endsWith(".toml")) {
+    const text = readText(full);
+    if (text === null) return rows;
+    for (const [key, row] of tomlRows(text)) {
+      rows.push({ source, key, row });
+    }
+  }
   return rows;
 }
 
 function corpusRows() {
-  return collectRows(path.join(root, "tests", "fixtures", "codex"), (name) => `fixture ${name}`);
+  const base = path.join(root, "tests", "fixtures", "codex");
+  const rows = [];
+  for (const version of listDir(base).filter((entry) => entry.isDirectory())) {
+    const dir = path.join(base, version.name);
+    for (const entry of listDir(dir).filter((entry) => entry.isFile())) {
+      rows.push(...rowsFromFile(path.join(dir, entry.name), `fixture ${version.name}/${entry.name}`));
+    }
+  }
+  return rows;
 }
 
 function installedRows() {
   const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-  const rows = collectRows(
-    path.join(home, "plugins", "cache", "openai-bundled"),
-    (name) => `plugin ${name}`
-  );
+  const rows = [];
+  // The bridge launches the newest cached version of each bundled plugin, so
+  // only that version is compared.
+  const cache = path.join(home, "plugins", "cache", "openai-bundled");
+  for (const plugin of listDir(cache).filter((entry) => entry.isDirectory())) {
+    const versions = listDir(path.join(cache, plugin.name))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort(compareVersions);
+    const newest = versions.at(-1);
+    if (!newest) continue;
+    const dir = path.join(cache, plugin.name, newest);
+    for (const entry of listDir(dir).filter((entry) => entry.isFile())) {
+      rows.push(...rowsFromFile(path.join(dir, entry.name), `plugin ${plugin.name}/${newest}/${entry.name}`));
+    }
+  }
   const config = readText(path.join(home, "config.toml"));
   if (config !== null) {
     for (const [key, row] of tomlRows(config)) {
@@ -168,30 +319,100 @@ function installedRows() {
   return rows;
 }
 
-function diffKeys(row, reference) {
-  const mine = new Set(Object.keys((row && row.env) || {}));
-  const known = new Set(Object.keys((reference && reference.env) || {}));
-  const added = [...mine].filter((key) => !known.has(key)).sort();
-  const removed = [...known].filter((key) => !mine.has(key)).sort();
-  return { added, removed };
+function symmetricDifference(left, right) {
+  const other = new Set(right);
+  const mine = new Set(left);
+  return [
+    ...left.filter((item) => !other.has(item)),
+    ...right.filter((item) => !mine.has(item)),
+  ];
 }
 
-/// SemVer core comparison; a pre-release sorts below its release.
+function describeDifference(entry, reference) {
+  if (!reference) return ["no reference row in the corpus"];
+  const parts = [];
+  const row = entry.row;
+  const known = reference.row;
+  if (entry.key !== reference.key) parts.push(`row key ${reference.key} -> ${entry.key}`);
+  const env = symmetricDifference(row.env, known.env);
+  if (env.length) parts.push(`env keys differ: ${env.join(", ")}`);
+  const fields = symmetricDifference(row.fields, known.fields);
+  if (fields.length) parts.push(`fields differ: ${fields.join(", ")}`);
+  if (row.command !== known.command) parts.push("launcher file name differs");
+  if (JSON.stringify(row.args) !== JSON.stringify(known.args)) parts.push("args differ");
+  const envVars = symmetricDifference(
+    row.env_vars.map((item) => `${item.name}=${item.source ?? ""}`),
+    known.env_vars.map((item) => `${item.name}=${item.source ?? ""}`)
+  );
+  if (envVars.length) {
+    parts.push(`env_vars differ: ${envVars.map((item) => item.split("=")[0]).join(", ")}`);
+  }
+  if (
+    JSON.stringify(row.enabled_tools) !== JSON.stringify(known.enabled_tools) ||
+    JSON.stringify(row.disabled_tools) !== JSON.stringify(known.disabled_tools)
+  ) {
+    parts.push("tool policy differs");
+  }
+  return parts;
+}
+
+/// SemVer comparison; a pre-release sorts below its release and numeric
+/// pre-release identifiers compare numerically.
 function compareVersions(left, right) {
-  const core = (version) => {
-    const [numbers, pre] = version.split("-", 2);
-    const parts = numbers.split(".").map((part) => Number.parseInt(part, 10) || 0);
-    return { parts: [parts[0] || 0, parts[1] || 0, parts[2] || 0], pre: pre === undefined ? null : pre };
+  const parse = (version) => {
+    const dash = version.indexOf("-");
+    const core = dash === -1 ? version : version.slice(0, dash);
+    const pre = dash === -1 ? null : version.slice(dash + 1);
+    return { parts: core.split(".").map((part) => Number.parseInt(part, 10) || 0), pre };
   };
-  const a = core(left);
-  const b = core(right);
-  for (let index = 0; index < 3; index += 1) {
-    if (a.parts[index] !== b.parts[index]) return a.parts[index] < b.parts[index] ? -1 : 1;
+  const comparePre = (a, b) => {
+    const leftParts = a.split(".");
+    const rightParts = b.split(".");
+    for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index += 1) {
+      const l = leftParts[index];
+      const r = rightParts[index];
+      if (l === undefined) return -1;
+      if (r === undefined) return 1;
+      const ln = /^\d+$/.test(l);
+      const rn = /^\d+$/.test(r);
+      if (ln && rn) {
+        const diff = Number(l) - Number(r);
+        if (diff !== 0) return diff < 0 ? -1 : 1;
+      } else if (ln !== rn) {
+        return ln ? -1 : 1;
+      } else if (l !== r) {
+        return l < r ? -1 : 1;
+      }
+    }
+    return 0;
+  };
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < Math.max(a.parts.length, b.parts.length); index += 1) {
+    const diff = (a.parts[index] || 0) - (b.parts[index] || 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
   }
   if (a.pre === b.pre) return 0;
   if (a.pre === null) return 1;
   if (b.pre === null) return -1;
-  return a.pre < b.pre ? -1 : 1;
+  return comparePre(a.pre, b.pre);
+}
+
+// Prefer a corpus row under the same key; otherwise the one that differs in
+// the fewest respects, so a renamed row is compared with its own shape.
+function pickReference(entry, corpus) {
+  const sameKey = corpus.find((candidate) => candidate.key === entry.key);
+  if (sameKey) return sameKey;
+  let best = null;
+  let bestCount = Infinity;
+  for (const candidate of corpus) {
+    const count = describeDifference(entry, candidate).length;
+    if (count < bestCount) {
+      best = candidate;
+      bestCount = count;
+    }
+  }
+  return best;
 }
 
 async function main() {
@@ -199,24 +420,21 @@ async function main() {
   if (corpus.length === 0) {
     findings.push("fixture corpus is empty under tests/fixtures/codex");
   }
-  const corpusBySignature = new Map(corpus.map((entry) => [signature(entry.row), entry]));
+  const corpusBySignature = new Map(corpus.map((entry) => [signature(entry), entry]));
 
   const installed = installedRows().filter((entry) => isNativeRow(entry.row));
   if (installed.length === 0) {
     notes.push("no installed native Codex launch row found; skipped the corpus comparison");
   }
   for (const entry of installed) {
-    const match = corpusBySignature.get(signature(entry.row));
+    const match = corpusBySignature.get(signature(entry));
     if (match) {
       notes.push(`${entry.source}: ${entry.key} matches ${match.source}`);
       continue;
     }
-    const reference = corpus.find((candidate) => candidate.key === entry.key) || corpus[0];
-    const { added, removed } = reference ? diffKeys(entry.row, reference.row) : { added: [], removed: [] };
+    const reference = pickReference(entry, corpus);
     findings.push(
-      `unknown launch-row shape: ${entry.source} ${entry.key}` +
-        (added.length ? `; env keys not in ${reference.key}: ${added.join(", ")}` : "") +
-        (removed.length ? `; env keys missing vs ${reference.key}: ${removed.join(", ")}` : "")
+      `unknown launch-row shape: ${entry.source} ${entry.key}; ${describeDifference(entry, reference).join("; ")}`
     );
   }
 
@@ -245,6 +463,14 @@ async function main() {
   process.exitCode = findings.length === 0 ? 0 : 1;
 }
 
-module.exports = { compareVersions };
+module.exports = {
+  compareVersions,
+  corpusRows,
+  describeDifference,
+  isNativeRow,
+  jsonRow,
+  signature,
+  tomlRows,
+};
 
 if (require.main === module) main();

@@ -8,7 +8,7 @@
     "codex-browser-bridge": "bin/codex-browser-bridge.js"
   },
   "scripts": {
-    "test": "node --test scripts/install.test.js scripts/update-check.test.js ../scripts/check-contracts.test.js ../scripts/bump-version.test.js",
+    "test": "node --test scripts/install.test.js scripts/update-check.test.js ../scripts/check-contracts.test.js ../scripts/check-upstream-drift.test.js ../scripts/bump-version.test.js",
     "check:package": "node scripts/check-package.js",
     "prepack": "node scripts/prepare-package.js",
     "postpack": "node scripts/clean-package.js",
