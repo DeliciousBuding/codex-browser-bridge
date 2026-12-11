@@ -338,6 +338,61 @@ fn packaged_roots_are_found_in_lists_and_json_values() {
         drift::packaged_roots(r"C:\Program Files\WindowsApps\Other.Package_1.0_x64__abc")
             .is_empty()
     );
+    // A sibling package that only starts with the family name is not the family.
+    assert!(
+        drift::packaged_roots(r"C:\Program Files\WindowsApps\OpenAI.CodexCli_1.0_x64__abc")
+            .is_empty()
+    );
+    assert_eq!(
+        drift::packaged_roots(
+            r"C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1207-868-0\app"
+        ),
+        BTreeSet::from([
+            r"C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1207-868-0".to_string()
+        ])
+    );
+    // Text written directly in front of a packaged path stays outside the root.
+    for text in [format!(r"--prefix {old}\bin"), format!("`{old}/app`")] {
+        let roots = drift::packaged_roots(&text);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(
+            roots
+                .iter()
+                .all(|root| root.starts_with(r"C:\Program Files\WindowsApps\OpenAI.Codex_")),
+            "{roots:?}"
+        );
+    }
+}
+
+#[test]
+fn browser_identity_reads_object_env_vars_and_ignores_key_names() {
+    let rows = json!({
+        "doris-cua": {"command": "cua", "env": {"BROWSER_USE_AVAILABLE_BACKENDS": "chrome"}},
+        "renamed": {
+            "command": "node",
+            "env_vars": [{"name": "BROWSER_USE_ACCESS_PIPE_PATH", "source": "local"}]
+        }
+    });
+    let rows = rows.as_object().unwrap();
+    assert_eq!(drift::classify_row(&rows["doris-cua"]), None);
+    assert_eq!(
+        drift::classify_row(&rows["renamed"]),
+        Some(NativeServer::Browser)
+    );
+    let (key, _) = drift::select_row(NativeServer::Browser, rows).unwrap();
+    assert_eq!(key, "renamed");
+}
+
+#[test]
+fn config_without_mcp_servers_reports_no_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
+    assert_eq!(describe_config_rows(&path), "none");
+    std::fs::write(&path, "[mcp_servers.other]\ncommand = 'x'\n").unwrap();
+    assert_eq!(describe_config_rows(&path), "other (unrecognized)");
+    std::fs::write(&path, "not = [toml\n").unwrap();
+    assert_eq!(describe_config_rows(&path), "unreadable");
 }
 
 #[test]
@@ -404,54 +459,91 @@ fn missing_node_repl_path_is_a_warning_not_a_failure() {
     let path = directory.path().join("native.json");
     std::fs::write(&path, configuration.to_string()).unwrap();
     let launch = Launch::discover(NativeServer::Computer, Some(&path)).unwrap();
-    assert!(launch
+    let warning = launch
         .warnings
         .iter()
-        .any(|warning| warning.contains("CUA_REPL_NODE_REPL_PATH")));
+        .find(|warning| warning.contains("CUA_REPL_NODE_REPL_PATH"))
+        .expect("warning names the key");
+    // Runtime env values stay out of diagnostics.
+    assert!(!warning.contains("relative.exe"), "{warning}");
 }
 
 #[test]
 fn codex_fixture_rows_classify_and_select_by_identity() {
-    let computer: Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/codex/26.1201.41126/unified-computer-use.mcp.json"
-    ))
-    .unwrap();
-    let rows = computer["mcpServers"].as_object().unwrap();
-    let row = &rows["cua_repl"];
-    assert_eq!(drift::classify_row(row), Some(NativeServer::Computer));
-    // Unknown upstream fields must not break row deserialization.
-    let parsed: LaunchRow = serde_json::from_value(row.clone()).unwrap();
-    assert_eq!(parsed.args, ["--require-browser-access"]);
-    assert_eq!(
-        parsed.enabled_tools.as_deref(),
-        Some(
-            [
-                "js".to_string(),
-                "js_reset".to_string(),
-                "turn_ended".to_string()
-            ]
-            .as_slice()
+    // Every version directory in the corpus is checked, so a newly captured
+    // row that changed shape fails here instead of on a user machine.
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex");
+    let mut versions = std::fs::read_dir(&corpus)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    versions.sort();
+    assert!(
+        !versions.is_empty(),
+        "no fixture versions in {}",
+        corpus.display()
+    );
+    for version in versions {
+        let label = version.file_name().unwrap().to_string_lossy().into_owned();
+        let computer: Value = serde_json::from_str(
+            &std::fs::read_to_string(version.join("unified-computer-use.mcp.json"))
+                .unwrap_or_else(|error| panic!("{label}: {error}")),
         )
-    );
+        .unwrap();
+        let rows = computer["mcpServers"].as_object().unwrap();
+        let row = &rows["cua_repl"];
+        assert_eq!(
+            drift::classify_row(row),
+            Some(NativeServer::Computer),
+            "{label}"
+        );
+        // Unknown upstream fields must not break row deserialization.
+        let parsed: LaunchRow = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(parsed.args, ["--require-browser-access"], "{label}");
+        assert_eq!(
+            parsed.enabled_tools.as_deref(),
+            Some(
+                [
+                    "js".to_string(),
+                    "js_reset".to_string(),
+                    "turn_ended".to_string()
+                ]
+                .as_slice()
+            ),
+            "{label}"
+        );
 
-    let mut renamed = rows.clone();
-    let moved = renamed.remove("cua_repl").unwrap();
-    renamed.insert("unified-desktop".into(), moved);
-    let (key, _) = drift::select_row(NativeServer::Computer, &renamed).unwrap();
-    assert_eq!(key, "unified-desktop");
-    assert!(drift::select_row(NativeServer::Browser, &renamed).is_none());
+        let mut renamed = rows.clone();
+        let moved = renamed.remove("cua_repl").unwrap();
+        renamed.insert("unified-desktop".into(), moved);
+        let (key, _) = drift::select_row(NativeServer::Computer, &renamed).unwrap();
+        assert_eq!(key, "unified-desktop", "{label}");
+        assert!(
+            drift::select_row(NativeServer::Browser, &renamed).is_none(),
+            "{label}"
+        );
 
-    let browser: toml::Value = toml::from_str(include_str!(
-        "../../tests/fixtures/codex/26.1201.41126/config.node_repl.toml"
-    ))
-    .unwrap();
-    let table = browser["mcp_servers"].as_table().unwrap();
-    let rows = json_rows(table.iter());
-    assert_eq!(
-        drift::classify_row(&rows["node_repl"]),
-        Some(NativeServer::Browser)
-    );
-    assert!(drift::select_row(NativeServer::Computer, &rows).is_none());
+        let browser: toml::Value = toml::from_str(
+            &std::fs::read_to_string(version.join("config.node_repl.toml"))
+                .unwrap_or_else(|error| panic!("{label}: {error}")),
+        )
+        .unwrap();
+        let table = browser["mcp_servers"].as_table().unwrap();
+        let rows = json_rows(table.iter());
+        assert_eq!(
+            drift::classify_row(&rows["node_repl"]),
+            Some(NativeServer::Browser),
+            "{label}"
+        );
+        assert!(
+            drift::select_row(NativeServer::Computer, &rows).is_none(),
+            "{label}"
+        );
+        // Discovery deserializes the TOML row itself; keep the real sample valid.
+        let parsed: LaunchRow = table["node_repl"].clone().try_into().unwrap();
+        assert!(!parsed.command.is_empty(), "{label}");
+    }
 }
 
 #[test]

@@ -725,6 +725,8 @@ fn native_cli_reports_untested_protocol_versions_without_refusing_them() {
         ("2026-07-28", false, true),
         ("2099-01-01", false, true),
         ("", false, false),
+        (" ", false, false),
+        ("\t", false, false),
         ("<missing>", false, false),
     ] {
         let fixture = Fixture::new();

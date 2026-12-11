@@ -27,18 +27,19 @@ fn describe_rows(rows: &Map<String, Value>) -> String {
     }
 }
 
-fn describe_config_rows(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-        .and_then(|document| {
-            document
-                .get("mcp_servers")
-                .and_then(toml::Value::as_table)
-                .map(|table| json_rows(table.iter()))
-        })
-        .map(|rows| describe_rows(&rows))
-        .unwrap_or_else(|| "unreadable".to_string())
+pub(super) fn describe_config_rows(path: &Path) -> String {
+    // A readable configuration without an `mcp_servers` table has no rows to
+    // describe; only an unreadable or invalid file is reported as unreadable.
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "unreadable".to_string();
+    };
+    let Ok(document) = toml::from_str::<toml::Value>(&text) else {
+        return "unreadable".to_string();
+    };
+    let Some(table) = document.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return "none".to_string();
+    };
+    describe_rows(&json_rows(table.iter()))
 }
 
 pub(super) const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -392,10 +393,11 @@ impl Launch {
             if let Some(repl) = env_value(&environment, "CUA_REPL_NODE_REPL_PATH") {
                 let repl = Path::new(repl);
                 if !repl.is_absolute() || !repl.is_file() {
-                    self.warnings.push(format!(
-                        "CUA_REPL_NODE_REPL_PATH '{}' is not an installed executable; the native runtime may fail to start",
-                        repl.display()
-                    ));
+                    // Diagnostics name the key only; runtime env values stay out of logs.
+                    self.warnings.push(
+                        "CUA_REPL_NODE_REPL_PATH is not an installed executable; the native runtime may fail to start"
+                            .to_string(),
+                    );
                 }
             }
         }

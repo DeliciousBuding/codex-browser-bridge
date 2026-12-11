@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 打包根愈合现在要求包族后有包名边界，仅共享前缀的兄弟包（例如 `OpenAI.CodexCli_…`）不会再被选成替代根。
+- 打包根从最后一个盘符前缀开始，路径前直接书写的文本不再被并入根、改写时被删掉。
+- Browser 运行时身份同时读取 `{name, source}` 形式的 `env_vars` 条目，与 `LaunchRow` 已支持的反序列化形式一致。
+- `CUA_REPL_NODE_REPL_PATH` 的 warning 不再打印该变量的值。
+- 可读但没有 `mcp_servers` 表的 Codex 配置报告为没有行，不再报成读不了。
+- 原生 initialize 响应里仅含空白的 `protocolVersion` 与空串一样被拒绝。
+- launch row 样本测试遍历 `tests/fixtures/codex/` 下每个版本目录，新拷入的样本形状变化会在 CI 失败。
+
 ## [3.0.7] - 2026-12-08
 
 ### 新增

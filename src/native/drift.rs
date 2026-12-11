@@ -90,7 +90,8 @@ fn has_browser_marker(row: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|vars| {
             vars.iter()
-                .filter_map(Value::as_str)
+                // `env_vars` entries are names or `{name, source}` objects.
+                .filter_map(|var| var.as_str().or_else(|| var.get("name")?.as_str()))
                 .any(|name| name.starts_with("BROWSER_USE_ACCESS_"))
         })
 }
@@ -189,15 +190,35 @@ pub(super) fn packaged_roots(text: &str) -> BTreeSet<String> {
                         | '>'
                 )
             })
-            .map_or(0, |index| index + 1);
+            .map_or(0, |index| index + 1)
+            .max(drive_anchor(&text[..at]).unwrap_or(0));
         roots.insert(text[start..package_end].to_string());
     }
     roots
 }
 
+/// Byte index of the last `X:\` / `X:/` drive prefix in `prefix`.
+///
+/// `Program Files` keeps a space out of the delimiter set, so text written
+/// directly in front of a packaged path (`--prefix C:\Program Files\…`, a
+/// backtick template) would otherwise become part of the root and be dropped
+/// when the root is rewritten.
+fn drive_anchor(prefix: &str) -> Option<usize> {
+    let bytes = prefix.as_bytes();
+    (0..bytes.len().saturating_sub(2)).rev().find(|&index| {
+        bytes[index].is_ascii_alphabetic()
+            && bytes[index + 1] == b':'
+            && matches!(bytes[index + 2], b'\\' | b'/')
+    })
+}
+
 fn package_family(package: &str) -> Option<&'static str> {
     PACKAGE_FAMILIES.iter().copied().find(|family| {
-        package.len() > family.len() && package[..family.len()].eq_ignore_ascii_case(family)
+        // MSIX names are `Name_Version_Arch__Publisher` (the primary runtime
+        // uses `Name.vXX-…`); a sibling package must not join another family.
+        package.len() > family.len()
+            && package[..family.len()].eq_ignore_ascii_case(family)
+            && package[family.len()..].starts_with(['_', '.'])
     })
 }
 

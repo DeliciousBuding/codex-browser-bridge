@@ -6,6 +6,16 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+### Fixed
+
+- Packaged-root healing now requires a package-name boundary after the family, so a sibling package that only shares the prefix (for example `OpenAI.CodexCli_…`) can no longer be chosen as the replacement root.
+- Packaged roots start at the last drive prefix, so text written directly in front of a packaged path is no longer absorbed into the root and dropped when the root is rewritten.
+- Browser runtime identity also reads `{name, source}` `env_vars` entries, the form `LaunchRow` already deserializes.
+- The `CUA_REPL_NODE_REPL_PATH` warning no longer prints the variable's value.
+- A readable Codex configuration without an `mcp_servers` table is reported as having no rows instead of as unreadable.
+- A whitespace-only `protocolVersion` in the native initialize response is refused like an empty one.
+- The launch-row fixture test walks every version directory under `tests/fixtures/codex/`, so a newly captured row that changed shape fails in CI.
+
 ## [3.0.7] - 2026-12-08
 
 ### Added

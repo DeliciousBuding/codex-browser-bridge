@@ -112,7 +112,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
             .get("protocolVersion")
             .and_then(Value::as_str)
             .context("native initialize response missing protocolVersion")?;
-        if protocol.is_empty() {
+        if protocol.trim().is_empty() {
             bail!("native initialize response has an empty protocolVersion");
         }
         // An unknown version is upstream drift, not a reason to refuse the
