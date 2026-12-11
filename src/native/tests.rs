@@ -731,6 +731,81 @@ async fn reader_strips_a_leading_bom_from_the_first_frame_only() {
 }
 
 #[tokio::test]
+async fn reader_accepts_a_frame_at_the_limit_and_rejects_one_over_it() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    // A blank line of exactly 64 MiB including its newline is within the limit.
+    let mut at_limit = vec![b' '; LIMIT - 1];
+    at_limit.push(b'\n');
+    let mut transport = JsonTransport::for_side(&at_limit[..], tokio::io::sink(), "native");
+    assert_eq!(transport.receive().await.unwrap(), None);
+    drop(transport);
+
+    let over_limit = vec![b' '; LIMIT + 1];
+    let mut transport = JsonTransport::for_side(&over_limit[..], tokio::io::sink(), "native");
+    let error = transport.receive().await.unwrap_err();
+    assert!(error.to_string().contains("64 MiB"), "{error:#}");
+}
+
+#[tokio::test]
+async fn host_garbage_frame_still_cancels_and_ends_open_turns() {
+    let (host_io, mut client_io) = tokio::io::duplex(32768);
+    let (bridge_io, fixture_io) = tokio::io::duplex(32768);
+    let (hr, hw) = tokio::io::split(host_io);
+    let (nr, nw) = tokio::io::split(bridge_io);
+    let task = tokio::spawn(async move {
+        relay(
+            &mut JsonTransport::new(hr, hw),
+            &mut JsonTransport::new(nr, nw),
+            std::future::pending(),
+            &ToolPolicy::default(),
+        )
+        .await
+    });
+    let (fr, mut fw) = tokio::io::split(fixture_io);
+    let mut fixture = BufReader::new(fr);
+    // An open js execution, dispatched to the worker.
+    client_io
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"js\",\"arguments\":{\"code\":\"x\"}}}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout_read_line(&mut fixture, &mut line).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["method"],
+        "tools/call"
+    );
+
+    // The host then writes a frame that is not JSON.
+    client_io.write_all(b"not json\n").await.unwrap();
+    line.clear();
+    timeout_read_line(&mut fixture, &mut line).await;
+    let cancel: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], 1);
+    line.clear();
+    timeout_read_line(&mut fixture, &mut line).await;
+    let hook: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(hook["method"], "tools/call");
+    assert_eq!(hook["params"]["name"], "turn_ended");
+    assert_eq!(hook["params"]["arguments"]["hook_event_name"], "Interrupt");
+    fw.write_all(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":hook["id"],"result":{"isError":false}})
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err(), "a malformed host frame is an error");
+}
+
+#[tokio::test]
 async fn relay_rejects_bad_call_metadata_without_closing_the_session() {
     let (host_io, client_io) = tokio::io::duplex(32768);
     let (native_io, fixture_io) = tokio::io::duplex(32768);
