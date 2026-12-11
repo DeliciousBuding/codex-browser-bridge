@@ -88,7 +88,7 @@ test("a job timeout cannot satisfy the CI test and coverage step timeouts", t =>
   for (const job of ["rust", "test-lib", "macos"]) {
     assert.ok(invalid.stderr.includes(`${job}: cargo test --locked needs a positive step timeout-minutes`), invalid.stderr);
   }
-  assert.match(invalid.stderr, /rust: cargo llvm-cov needs a positive step timeout-minutes/);
+  assert.match(invalid.stderr, /coverage: cargo llvm-cov needs a positive step timeout-minutes/);
 });
 
 test("plugin example transports follow each client's local command schema", t => {

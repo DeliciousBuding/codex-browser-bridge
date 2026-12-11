@@ -47,6 +47,20 @@ jobs:
         timeout-minutes: 10
         shell: bash
         run: cargo test --locked
+
+  coverage:
+    # Runs beside `rust`, so the wall clock is one instrumented run instead of
+    # a plain test run followed by a second, instrumented one.
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (toolchain: 1.88.0)
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-coverage
       - name: Install cargo-llvm-cov
         # Prebuilt binary via taiki-e — avoids `cargo install` compiling the
         # cargo-llvm-cov independently of the project build.
