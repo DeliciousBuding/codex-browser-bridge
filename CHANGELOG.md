@@ -15,6 +15,11 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 - A readable Codex configuration without an `mcp_servers` table is reported as having no rows instead of as unreadable.
 - A whitespace-only `protocolVersion` in the native initialize response is refused like an empty one.
 - The launch-row fixture test walks every version directory under `tests/fixtures/codex/`, so a newly captured row that changed shape fails in CI.
+- The npm installer keeps an idle deadline on a proxy tunnel after `CONNECT` 200, so a proxy that stops forwarding can no longer hang the update check or `postinstall` indefinitely.
+- The update cache is read only for strict SemVer `latest` values of at most 64 KiB, so a malformed or tampered value is never echoed into `doctor` output or logs; pre-release identifiers compare numerically and build metadata is ignored.
+- The relay strips a leading UTF-8 BOM from the first frame, as `batch` and configuration reads already do.
+- `scripts/check-upstream-drift.js` also compares the row key, launcher file name, tool policy and `env_vars` sources, reads multi-line arrays and inline tables, and compares only the newest cached plugin version; findings name the fields that differ and never print values.
+- `scripts/check-actions-pinned.js` checks flow-style steps and jobs and no longer reads `uses:` lines inside block scalars.
 
 ## [3.0.7] - 2026-12-08
 

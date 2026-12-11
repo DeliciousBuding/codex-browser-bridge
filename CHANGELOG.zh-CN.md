@@ -13,6 +13,11 @@
 - 可读但没有 `mcp_servers` 表的 Codex 配置报告为没有行，不再报成读不了。
 - 原生 initialize 响应里仅含空白的 `protocolVersion` 与空串一样被拒绝。
 - launch row 样本测试遍历 `tests/fixtures/codex/` 下每个版本目录，新拷入的样本形状变化会在 CI 失败。
+- npm 安装器在 `CONNECT` 200 之后继续保留空闲超时，代理不再转发时更新检查或 `postinstall` 不会无限挂起。
+- 更新缓存只接受不超过 64 KiB 的严格 SemVer `latest`，畸形或被篡改的值不会回显到 `doctor` 输出或日志；预发布标识符按数值比较，忽略 build metadata。
+- 中继会剥掉首帧开头的 UTF-8 BOM，与 `batch` 和配置读取一致。
+- `scripts/check-upstream-drift.js` 同时比对行键、启动器文件名、工具策略与 `env_vars` 的 source，读取跨行数组和内联表，只比较插件缓存的最新版本；结果只报字段名，不打印取值。
+- `scripts/check-actions-pinned.js` 会检查 flow 写法的 step 与 job，不再把块标量里的 `uses:` 行当成 workflow 键。
 
 ## [3.0.7] - 2026-12-08
 
