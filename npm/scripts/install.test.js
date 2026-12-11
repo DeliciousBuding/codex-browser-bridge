@@ -459,6 +459,21 @@ test("CONNECT accepts a complete header split across writes", { timeout: 5000 },
   socket.destroy();
 });
 
+test("a proxy that goes silent after CONNECT 200 times out instead of hanging", { timeout: 10000 }, async (t) => {
+  const proxy = await listenProxy(t, socket => socket.once("data", () => {
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+  }));
+  const started = Date.now();
+  await assert.rejects(
+    requestBuffer("https://example.com/asset", {
+      env: { HTTPS_PROXY: `http://${proxy.host}:${proxy.port}` },
+      timeoutMs: 1000,
+    }),
+    /timeout/
+  );
+  assert.ok(Date.now() - started < 5000, "the idle deadline must bound the tunnel");
+});
+
 const unsupportedLibc = process.platform === "linux" && (() => {
   try { resolveTarget(process.platform, process.arch, runtimeGlibc()); return false; }
   catch { return "requires a supported native target"; }

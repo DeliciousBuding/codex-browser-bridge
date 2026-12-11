@@ -119,15 +119,18 @@ function requestBuffer(url, options = {}) {
   const get = options.get || https.get;
   return new Promise((resolve, reject) => {
     let settled = false;
+    let tunnel = null;
     const fail = (err) => {
       if (settled) return;
       settled = true;
+      if (tunnel) tunnel.setTimeout(0);
       reject(err);
     };
     const headers = { "User-Agent": "codex-browser-bridge-npm" };
     const onResponse = (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
+        if (tunnel) tunnel.setTimeout(0);
         if (maxRedirects <= 0) {
           fail(new Error(`too many redirects: ${url}`));
           return;
@@ -176,6 +179,7 @@ function requestBuffer(url, options = {}) {
       res.on("end", () => {
         if (!settled) {
           settled = true;
+          if (tunnel) tunnel.setTimeout(0);
           resolve(Buffer.concat(chunks));
         }
       });
@@ -201,6 +205,14 @@ function requestBuffer(url, options = {}) {
     connectTunnel(proxy, parsed.hostname, port, timeoutMs)
       .then(({ socket, leftover }) => {
         if (leftover.length > 0) socket.unshift(leftover);
+        // The request `timeout` option does not reach a socket handed over
+        // through createConnection, so the tunnel keeps its own idle deadline
+        // across the TLS handshake and the response.
+        tunnel = socket;
+        socket.setTimeout(timeoutMs, () => {
+          fail(new Error(`timeout: ${url}`));
+          socket.destroy();
+        });
         const tlsSocket = tls.connect({ socket, servername: parsed.hostname });
         const req = https.request(
           {
