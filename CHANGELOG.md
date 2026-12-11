@@ -6,6 +6,8 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.8] - 2026-12-11
+
 ### Fixed
 
 - Packaged-root healing now requires a package-name boundary after the family, so a sibling package that only shares the prefix (for example `OpenAI.CodexCli_…`) can no longer be chosen as the replacement root.

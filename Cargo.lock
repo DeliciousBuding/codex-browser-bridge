@@ -162,7 +162,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codex-browser-bridge"
-version = "3.0.7"
+version = "3.0.8"
 dependencies = [
  "anyhow",
  "base64",

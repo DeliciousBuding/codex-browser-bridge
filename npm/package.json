@@ -1,6 +1,6 @@
 {
   "name": "@delicious233/codex-browser-bridge",
-  "version": "3.0.7",
+  "version": "3.0.8",
   "mcpName": "io.github.DeliciousBuding/codex-browser-bridge",
   "private": false,
   "description": "MCP server and CLI that reuse the installed Codex Browser Use and Computer Use runtimes from Claude Code and other MCP clients.",
