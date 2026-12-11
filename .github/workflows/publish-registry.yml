@@ -18,17 +18,32 @@ jobs:
     name: publish server.json to the official registry
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # Bump deliberately; the signature identity below is tied to this tag.
+      MCP_PUBLISHER_VERSION: v1.8.23
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-      - name: Download mcp-publisher
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
         run: |
-          curl -fsSL -o mcp-publisher.tar.gz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.23/mcp-publisher_linux_amd64.tar.gz
-          tar -xzf mcp-publisher.tar.gz
-          publisher=$(find . -maxdepth 2 -type f -name mcp-publisher | head -n 1)
-          test -n "$publisher"
-          chmod +x "$publisher"
-          echo "PUBLISHER=$publisher" >> "$GITHUB_ENV"
-          "$publisher" --version
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl -fsSL -o "$archive" "$base_url/$archive"
+          curl -fsSL -o "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          # This job holds id-token: write, so only an asset signed by the
+          # registry's own release workflow may be extracted and executed.
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar -xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          chmod +x mcp-publisher
+          echo "PUBLISHER=./mcp-publisher" >> "$GITHUB_ENV"
+          ./mcp-publisher --version
       - name: Wait for the npm package of this version
         run: |
           version=$(node -p "require('./server.json').version")
