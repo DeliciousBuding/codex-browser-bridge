@@ -35,6 +35,14 @@ jobs:
     uses: example/tools/.github/workflows/ci.yml@${"b".repeat(40)} # v1
   local:
     uses: ./.github/workflows/x.yml
+  flow:
+    steps:
+      - { uses: example/flow@${"c".repeat(40)} } # v1
+      - run: |1
+       cat > out.yml <<'YAML'
+       uses: example/literal-indented@v1
+       YAML
+  flowjob: { uses: example/tools/.github/workflows/ci.yml@${"d".repeat(40)} } # v1
   check:
     steps:
       # uses: example/comment@v1
@@ -54,12 +62,20 @@ jobs:
   const valid = run(script, root);
   assert.equal(valid.status, 0, valid.stderr);
   fs.appendFileSync(file, "      -   uses: example/unpinned@v1\n      - name: Other step\n        uses: example/named@main\n");
-  fs.appendFileSync(file, "  floating:\n    uses: example/tools/.github/workflows/ci.yml@v1\n");
+  fs.appendFileSync(file, `      - { uses: example/flow-unpinned@v1 } # v1\n      - { uses: example/flow-nocomment@${"e".repeat(40)} }\n`);
+  fs.appendFileSync(file, "  floating:\n    uses: example/tools/.github/workflows/ci.yml@v1\n  flowbad: { uses: example/tools/.github/workflows/ci.yml@v1 } # v1\n");
   const invalid = run(script, root);
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /full commit SHA: example\/unpinned@v1/);
   assert.match(invalid.stderr, /full commit SHA: example\/named@main/);
   assert.match(invalid.stderr, /full commit SHA: example\/tools\/\.github\/workflows\/ci\.yml@v1/);
+  assert.match(invalid.stderr, /full commit SHA: example\/flow-unpinned@v1/);
+  assert.match(invalid.stderr, /include the version or branch next to the pinned SHA/);
+  assert.equal(invalid.stderr.match(/full commit SHA: example\/tools\/\.github\/workflows\/ci\.yml@v1/g).length, 2);
+  // Literal text inside block scalars and inputs is never reported.
+  for (const literal of ["example/literal@v1", "example/shell-list@v1", "example/folded@v1", "example/sample@v1", "example/input@v1", "example/literal-indented@v1"]) {
+    assert.doesNotMatch(invalid.stderr, new RegExp(literal.replace("/", "\\/")));
+  }
 });
 
 test("a job timeout cannot satisfy the CI test and coverage step timeouts", t => {

@@ -22,21 +22,12 @@ for (const file of workflows) {
   const rel = path.relative(process.cwd(), file).replace(/\\/g, "/");
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
   const parents = [];
-  lines.forEach((line, index) => {
-    // Track the indentation of mapping keys, including the first key after
-    // a sequence dash. Lines in run blocks remain children of `run`.
-    const field = /^( *)(- +)?(["']?)([\w.-]+)\3:(?:\s+(.*)|$)/.exec(line);
-    if (!field) return;
-    const [, spaces, dash = "", , key, value = ""] = field;
-    const indent = spaces.length + dash.length;
-    const parentIndentLimit = dash ? spaces.length : indent - 1;
-    while (parents.length && parents.at(-1).indent > parentIndentLimit) parents.pop();
-    const job = parents[0]?.key === "jobs" && parents.length === 2 && !dash;
-    const step = parents[0]?.key === "jobs" && parents.length === 3 && parents[2].key === "steps";
-    parents.push({ key, indent });
-    if (key !== "uses" || !(job || step)) return;
+  // Block scalar content is literal text, so a `uses:` line inside `run: |`
+  // or `env: SAMPLE: |` is never read as a workflow key.
+  let blockPending = false;
+  let blockIndent = null;
 
-    const spec = value.split(/[#\s]/, 1)[0].replace(/^["']|["']$/g, "");
+  const check = (index, line, spec) => {
     if (spec.startsWith("./") || spec.startsWith("../")) {
       return;
     }
@@ -60,6 +51,56 @@ for (const file of workflows) {
     }
     if (!/\s+#\s*\S/.test(line)) {
       failures.push(`${rel}:${index + 1}: include the version or branch next to the pinned SHA`);
+    }
+  };
+  const flowUses = (text) => {
+    const uses = /(?:^|[{,]\s*)uses:\s*([^,}]+)/.exec(text.trim());
+    return uses ? uses[1].split(/[#\s]/, 1)[0].replace(/^["']|["']$/g, "") : null;
+  };
+
+  lines.forEach((line, index) => {
+    if (blockPending || blockIndent !== null) {
+      if (line.trim() === "") return;
+      const contentIndent = line.length - line.trimStart().length;
+      if (blockPending) {
+        blockIndent = contentIndent;
+        blockPending = false;
+        return;
+      }
+      if (contentIndent >= blockIndent) return;
+      blockIndent = null;
+    }
+
+    // Track the indentation of mapping keys, including the first key after
+    // a sequence dash.
+    const field = /^( *)(- +)?(["']?)([\w.-]+)\3:(?:\s+(.*)|$)/.exec(line);
+    if (!field) {
+      // Flow-style step: `- { uses: example/action@<sha> } # v1`.
+      const flow = /^( *)- +\{(.*)\}/.exec(line);
+      const scalar = /^( *)- +[|>][0-9+-]*\s*(#.*)?$/.exec(line);
+      if (scalar) blockPending = true;
+      if (!flow) return;
+      while (parents.length && parents.at(-1).indent > flow[1].length) parents.pop();
+      if (!(parents[0]?.key === "jobs" && parents.length === 3 && parents[2].key === "steps")) return;
+      const spec = flowUses(flow[2]);
+      if (spec) check(index, line, spec);
+      return;
+    }
+    const [, spaces, dash = "", , key, value = ""] = field;
+    const indent = spaces.length + dash.length;
+    const parentIndentLimit = dash ? spaces.length : indent - 1;
+    while (parents.length && parents.at(-1).indent > parentIndentLimit) parents.pop();
+    const job = parents[0]?.key === "jobs" && parents.length === 2 && !dash;
+    const step = parents[0]?.key === "jobs" && parents.length === 3 && parents[2].key === "steps";
+    const jobFlow = parents[0]?.key === "jobs" && parents.length === 1;
+    parents.push({ key, indent });
+    if (/^[|>][0-9+-]*\s*(#.*)?$/.test(value)) blockPending = true;
+    if (key === "uses" && (job || step)) {
+      check(index, line, value.split(/[#\s]/, 1)[0].replace(/^["']|["']$/g, ""));
+    } else if (value.startsWith("{") && jobFlow) {
+      // Flow-style job: `build: { uses: example/tools/.github/workflows/ci.yml@<sha> } # v1`.
+      const spec = flowUses(value);
+      if (spec) check(index, line, spec);
     }
   });
 }
