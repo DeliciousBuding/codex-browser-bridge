@@ -135,7 +135,8 @@ Browser entry without printing values.
 Frame and buffer limits are fixed rather than configurable:
 
 - 64 MiB per native JSON-RPC frame
-- 8 MiB and 256 frames of outbound relay backlog per side
+- 8 MiB and 256 frames of outbound relay backlog per side, checked before the
+  next frame is read, so the byte total can exceed 8 MiB by that one frame
 - 1 MiB per `batch` input line
 - 100 catalog pages, 2,048 catalog items, and 64 KiB cursors in CLI/doctor
   traversal, with at most 1,024 pending requests and 64 open turns per MCP connection
@@ -147,9 +148,9 @@ default to 30 and 300 seconds and follow `startup_timeout_sec`/
 ### Deterministic worker ownership
 
 Each MCP connection or CLI invocation owns one worker process tree. Host stdin
-EOF lets queued frames finish writing under their existing deadlines. On
-worker EOF, the relay drains queued replies and notifications to the host,
-then reports the disconnect. While the worker is connected, exit cleanup
+EOF lets queued frames finish writing, bounded by one 10-second total drain
+deadline. On worker EOF, the relay drains queued replies and notifications to
+the host under the same 10-second total deadline, then reports the disconnect. While the worker is connected, exit cleanup
 cancels outstanding requests and sends `turn_ended` for each open execution
 context with a fresh `callId` and no `progressToken`. A settled call uses
 `Stop`. An interrupted tool uses `Interrupt`. A missing hook ends the hook loop.

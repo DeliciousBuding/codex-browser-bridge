@@ -265,8 +265,9 @@ Each MCP connection or CLI invocation owns one native worker process tree
 (Windows Job Object with `CREATE_NO_WINDOW`, or Unix process group). `js_reset`
 clears JavaScript bindings in the worker without closing user applications.
 
-Host stdin EOF drains queued frames before cleanup. Worker EOF drains queued
-output to the host before the bridge reports the disconnect. During normal
+Host stdin EOF drains queued frames before cleanup, and worker EOF drains queued
+output to the host before the bridge reports the disconnect; either drain has
+one 10-second total deadline. During normal
 cleanup or interrupt (`SIGINT`/`SIGTERM`), the bridge cancels outstanding
 requests, invokes `turn_ended` (`Stop` or `Interrupt`) for each remaining open
 turn with a fresh `callId` and no `progressToken`, closes child `stdin`, and

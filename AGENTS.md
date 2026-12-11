@@ -29,7 +29,7 @@ Codex / ChatGPT desktop 已经能通过内置原生运行时直接控制浏览�
 - 补齐调用关联元数据（`_meta.callId`、`_meta["x-codex-turn-metadata"]`、`_meta.sessionId`、`_meta.threadId`）时保持幂等；畸形元数据返回 `-32602`，不要关闭会话。
 - 子进程环境遵循 Codex CLI 策略：`env_clear()` 后只保留平台核心变量、launch row 的 `env` / `env_vars`、自定义 CA 变量；剥离 Codex 内部认证 token；Windows 裸命令按构造后的 `PATH` + `PATHEXT` 解析。
 - 每个连接或 CLI 调用拥有一个 worker 进程树；EOF/中断时取消在途请求、发 `turn_ended`、关闭 stdin、收掉进程树，超时或中断的调用绝不重放。
-- 帧与缓冲区上限保持固定：单帧 64 MiB、每侧出站积压 8 MiB / 256 帧、`batch` 单行 1 MiB、目录遍历 100 页 / 2048 项 / 64 KiB cursor。
+- 帧与缓冲区上限保持固定：单帧 64 MiB、每侧出站积压 8 MiB / 256 帧（在读下一帧前判定，字节数最多再多出刚读入的一帧）、`batch` 单行 1 MiB、目录遍历 100 页 / 2048 项 / 64 KiB cursor。
 - 重启 worker、回退到别的运行时、或静默重定向到另一 surface 都属于错误行为。
 
 ## 代码与验收纪律
