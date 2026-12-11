@@ -23,7 +23,7 @@ Codex / ChatGPT desktop 已经能通过内置原生运行时直接控制浏览�
 
 本项目是薄无状态 stdio 中继，不是浏览器自动化实现。改动应守住以下边界：
 
-- 工具目录、schema、分页 cursor、图片、错误、`elicitation/create` 审批和原生扩展字段一律原样透传，不做归一化或重编码。
+- 工具目录、schema、分页 cursor、图片、错误、`elicitation/create` 审批和原生扩展字段一律原样透传，不做归一化或重编码。透传是语义级的：字段、结构与取值不变，但 JSON 对象键序不保证保留，超过 f64 精度的数字字面量会被规范化。
 - 不在 bridge 内实现 CDP、DOM/无障碍快照、定位器、观察游标、工具 profile、浏览器 session 或权限 allowlist；这些属于已安装运行时。
 - 工具过滤以 launch row 的 `enabled_tools` / `disabled_tools` 为准，`enabled_tools` 先于 `disabled_tools`，并同时覆盖目录、直接 `tools/call` 与 `turn_ended` 清理钩子。
 - 补齐调用关联元数据（`_meta.callId`、`_meta["x-codex-turn-metadata"]`、`_meta.sessionId`、`_meta.threadId`）时保持幂等；畸形元数据返回 `-32602`，不要关闭会话。
