@@ -685,6 +685,52 @@ async fn relay_preserves_unknown_fields_in_known_mcp_messages() {
 }
 
 #[tokio::test]
+async fn relay_accepts_a_leading_bom_on_the_first_host_frame() {
+    let (host_io, mut client_io) = tokio::io::duplex(32768);
+    let (bridge_io, fixture_io) = tokio::io::duplex(32768);
+    let (hr, hw) = tokio::io::split(host_io);
+    let (nr, nw) = tokio::io::split(bridge_io);
+    let task = tokio::spawn(async move {
+        relay(
+            &mut JsonTransport::new(hr, hw),
+            &mut JsonTransport::new(nr, nw),
+            std::future::pending(),
+            &ToolPolicy::default(),
+        )
+        .await
+    });
+    let (fr, mut fw) = tokio::io::split(fixture_io);
+    let mut fixture = BufReader::new(fr);
+    let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+    client_io
+        .write_all(format!("\u{feff}{ping}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout_read_line(&mut fixture, &mut line).await;
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), ping);
+    let pong = json!({"jsonrpc":"2.0","id":1,"result":{}});
+    fw.write_all(format!("{pong}\n").as_bytes()).await.unwrap();
+    let mut client = BufReader::new(client_io);
+    line.clear();
+    timeout_read_line(&mut client, &mut line).await;
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), pong);
+    task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reader_strips_a_leading_bom_from_the_first_frame_only() {
+    let input = b"\xef\xbb\xbf\n\xef\xbb\xbf{\"id\":1}\n\xef\xbb\xbf{\"id\":2}\n";
+    let mut transport = JsonTransport::for_side(&input[..], tokio::io::sink(), "client");
+    // A BOM-only first line is blank, and the first frame may carry a BOM.
+    assert_eq!(transport.receive().await.unwrap(), Some(json!({"id":1})));
+    assert!(transport.receive().await.is_err());
+}
+
+#[tokio::test]
 async fn relay_rejects_bad_call_metadata_without_closing_the_session() {
     let (host_io, client_io) = tokio::io::duplex(32768);
     let (native_io, fixture_io) = tokio::io::duplex(32768);

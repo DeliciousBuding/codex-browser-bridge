@@ -146,6 +146,9 @@ pub(super) struct JsonReader<R> {
     pub(super) reader: BufReader<R>,
     buffer: Vec<u8>,
     side: &'static str,
+    /// Set once a non-blank frame has been read; a leading UTF-8 BOM is only
+    /// stripped from the first one.
+    started: bool,
 }
 
 impl<R: AsyncRead + Unpin> JsonReader<R> {
@@ -160,10 +163,18 @@ impl<R: AsyncRead + Unpin> JsonReader<R> {
                 self.buffer.shrink_to(0);
                 bail!("{} MCP frame exceeds 64 MiB", self.side);
             }
-            let row = if self.buffer.iter().all(u8::is_ascii_whitespace) {
+            let frame = if self.started {
+                &self.buffer[..]
+            } else {
+                self.buffer
+                    .strip_prefix(b"\xef\xbb\xbf")
+                    .unwrap_or(&self.buffer)
+            };
+            let row = if frame.iter().all(u8::is_ascii_whitespace) {
                 None
             } else {
-                Some(serde_json::from_slice(&self.buffer).context("invalid MCP JSON frame"))
+                self.started = true;
+                Some(serde_json::from_slice(frame).context("invalid MCP JSON frame"))
             };
             self.buffer.clear();
             if self.buffer.capacity() > MAX_CLI_LINE_BYTES {
@@ -291,6 +302,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> JsonTransport<R, W> {
                 reader: BufReader::with_capacity(64 * 1024, reader),
                 buffer: Vec::new(),
                 side,
+                started: false,
             },
             writer: JsonWriter {
                 writer,
