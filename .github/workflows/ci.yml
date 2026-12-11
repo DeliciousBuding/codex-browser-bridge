@@ -90,13 +90,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-24.04, ubuntu-24.04-arm]
+        # 18 is the floor declared in npm/package.json; 22 is what release uses.
+        node: ["18", "22"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           package-manager-cache: false
       - name: Test npm installer helpers
         shell: bash
