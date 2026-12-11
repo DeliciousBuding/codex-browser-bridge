@@ -1,0 +1,5 @@
+# CI pins the toolchain to the `rust-version` in Cargo.toml. Without this the
+# resolver may pick a newer patch release whose MSRV is higher (uuid >= 1.27
+# needs 1.89), and the next `cargo update` breaks the MSRV jobs.
+[resolver]
+incompatible-rust-versions = "fallback"
