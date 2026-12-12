@@ -1108,6 +1108,46 @@ fn malformed_codex_config_toml_redacts_source_line() {
 }
 
 #[test]
+fn native_cli_rejects_invalid_local_arguments_before_worker_start() {
+    let mut started = Vec::new();
+    for (name, arguments, expected) in [
+        (" ", "{}", "native call requires a nonempty tool name"),
+        ("js", "{", "invalid arguments JSON"),
+        ("js", "[]", "arguments must be a JSON object"),
+    ] {
+        let fixture = Fixture::new();
+        let output = run_output(fixture.command().args(["call", name, arguments]), b"");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        if fixture.root.path().join("pids.json").exists() {
+            fixture.assert_processes_exited();
+            started.push(expected);
+        }
+    }
+    assert!(
+        started.is_empty(),
+        "started a worker for invalid input: {started:?}"
+    );
+}
+
+#[test]
+fn native_cli_default_arguments_still_run() {
+    let fixture = Fixture::new();
+    let output = run_output(fixture.command().args(["call", "js"]), b"");
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["content"][0]["text"], "synthetic response");
+    let calls: Vec<_> = fixture
+        .frames()
+        .into_iter()
+        .filter(|row| row["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls[0]["params"]["arguments"], json!({}));
+    fixture.assert_processes_exited();
+}
+
+#[test]
 fn discovery_requires_a_home_or_explicit_config() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile");
@@ -1335,6 +1375,31 @@ fn native_cli_sigterm_during_startup_terminates_tree_without_inventing_a_turn() 
 }
 
 #[test]
+fn native_batch_worker_exit_with_input_open_reaps_tree() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command()
+        .arg("batch")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held_open = child.stdin.take().unwrap();
+    writeln!(
+        held_open,
+        "{}",
+        json!({"name":"js","arguments":{"code":"fixture/exit-after-reply"}})
+    )
+    .unwrap();
+    assert!(!wait(&mut child, Duration::from_secs(7)).success());
+    let output = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["content"][0]["text"], "synthetic response");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("native service closed connection"));
+    fixture.assert_processes_exited();
+    drop(held_open);
+}
+
+#[test]
 fn native_worker_exit_with_host_stdin_open_reaps_tree() {
     let fixture = Fixture::new();
     let mut child = fixture.command().spawn().unwrap();
@@ -1445,6 +1510,45 @@ fn native_cli_batch_can_end_one_of_two_explicit_turns() {
             ("js", "b"),
             ("turn_ended", "b")
         ]
+    );
+    fixture.assert_processes_exited();
+}
+
+#[test]
+fn native_cli_stalled_stdout_times_out_and_reaps_the_worker() {
+    stalled_cli_stdout("fixture/large-result", "Interrupt");
+}
+
+#[test]
+fn native_cli_stalled_rpc_error_output_times_out() {
+    stalled_cli_stdout("fixture/large-error", "Stop");
+}
+
+fn stalled_cli_stdout(code: &str, expected_event: &str) {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command()
+        .args(["call", "js", &json!({"code": code}).to_string()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the read end open without consuming it, as a stalled caller would.
+    let held_stdout = child.stdout.take().unwrap();
+    assert!(!wait(&mut child, Duration::from_secs(18)).success());
+    let output = child.wait_with_output().unwrap();
+    drop(held_stdout);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CLI output write timed out"));
+    let calls: Vec<_> = fixture
+        .frames()
+        .into_iter()
+        .filter(|row| row["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["params"]["arguments"]["code"], code);
+    assert_eq!(calls[1]["params"]["name"], "turn_ended");
+    assert_eq!(
+        calls[1]["params"]["arguments"]["hook_event_name"],
+        expected_event
     );
     fixture.assert_processes_exited();
 }

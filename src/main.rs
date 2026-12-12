@@ -50,13 +50,18 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(run());
-    // The host can keep stdin open after the worker exits. Tokio's blocking
-    // stdin reader cannot be cancelled, even after the relay releases it.
+    let result = runtime.block_on(async {
+        match run().await {
+            Ok(()) => Ok(()),
+            Err(error) => match native::print_rpc_error(&error).await {
+                Ok(()) => Err(error),
+                Err(delivery) => Err(error.context(format!("{delivery:#}"))),
+            },
+        }
+    });
+    // The host can keep stdin open or stop reading stdout. Tokio's blocking
+    // stdio operations cannot be cancelled once started.
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
-    if let Err(error) = &result {
-        native::print_rpc_error(error)?;
-    }
     result
 }
 

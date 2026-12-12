@@ -37,6 +37,9 @@ async function fetchLatest(timeoutMs = TIMEOUT_MS) {
   try {
     const body = await requestBuffer(REGISTRY_LATEST, {
       timeoutMs,
+      // A socket timeout is idle-only. The optional startup check gets one
+      // total budget, shared by the proxy tunnel and all redirects.
+      signal: AbortSignal.timeout(timeoutMs),
       maxBytes: MAX_BYTES,
       maxRedirects: 2,
     });

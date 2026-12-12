@@ -1,12 +1,14 @@
 use super::{
     launch::{Launch, ToolPolicy},
     relay::{cleanup_session, noninteractive_reply, Ending, TurnTracker},
-    transport::{finish, shutdown_signal, JsonTransport, OwnedProcess, MAX_CLI_LINE_BYTES},
+    transport::{
+        finish, shutdown_signal, JsonTransport, OwnedProcess, MAX_CLI_LINE_BYTES, WRITE_TIMEOUT,
+    },
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io::Write, path::Path, time::Duration};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 const MAX_NATIVE_CATALOG_PAGES: usize = 100;
@@ -130,6 +132,41 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
         Ok(())
     }
 
+    async fn reply_to_native(&mut self, row: &Value) -> Result<()> {
+        if let Some(reply) = noninteractive_reply(
+            row,
+            "native request requires an interactive MCP host; CLI did not approve this application",
+        ) {
+            self.write_failed = true;
+            self.native.send(reply).await?;
+            self.write_failed = false;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn read_batch_line(
+        &mut self,
+        reader: &mut BufReader<impl AsyncRead + Unpin>,
+        line: &mut Vec<u8>,
+    ) -> Result<usize> {
+        // Keep the same bounded read across worker messages: restarting it
+        // would reset the byte budget for a partially received line.
+        let mut input = tokio::io::AsyncReadExt::take(reader, (MAX_CLI_LINE_BYTES + 1) as u64);
+        let read = input.read_until(b'\n', line);
+        tokio::pin!(read);
+        loop {
+            tokio::select! {
+                bytes = &mut read => return Ok(bytes?),
+                row = self.native.receive() => {
+                    let row = row?.context("native service closed connection while waiting for batch input")?;
+                    tokio::time::timeout(self.tool_timeout, self.reply_to_native(&row))
+                        .await
+                        .context("native batch reply timed out")??;
+                }
+            }
+        }
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
         let id = json!(self.next_id);
@@ -151,11 +188,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Worker<R, W> {
                 .await?
                 .context("native service closed connection")?;
             if row.get("method").is_some() {
-                if let Some(reply) = noninteractive_reply(&row, "native request requires an interactive MCP host; CLI did not approve this application") {
-                    self.write_failed = true;
-                    self.native.send(reply).await?;
-                    self.write_failed = false;
-                }
+                self.reply_to_native(&row).await?;
                 continue;
             }
             if row.get("id") == Some(&id) {
@@ -316,22 +349,19 @@ pub async fn run_doctor(launch: Launch) -> Result<()> {
     if let Some(latest) = &update_available {
         warnings.push(super::update::upgrade_hint(latest));
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "bridge_version": env!("CARGO_PKG_VERSION"),
-            "codex_app_version": launch.env.get("BROWSER_USE_CODEX_APP_VERSION"),
-            "update_available": update_available,
-            "launch": launch.summary(),
-            "protocol": protocol,
-            "protocol_untested": untested,
-            "tools": tools.iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>(),
-            "warnings": warnings,
-            "status": "native_mcp_connected",
-            "cleanup_confirmed": true
-        }))?
-    );
-    Ok(())
+    let result = json!({
+        "bridge_version": env!("CARGO_PKG_VERSION"),
+        "codex_app_version": launch.env.get("BROWSER_USE_CODEX_APP_VERSION"),
+        "update_available": update_available,
+        "launch": launch.summary(),
+        "protocol": protocol,
+        "protocol_untested": untested,
+        "tools": tools.iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>(),
+        "warnings": warnings,
+        "status": "native_mcp_connected",
+        "cleanup_confirmed": true
+    });
+    write_cli_line(serde_json::to_vec_pretty(&result)?).await
 }
 
 pub async fn run_cli(
@@ -340,6 +370,21 @@ pub async fn run_cli(
     image_dir: Option<&Path>,
     omit_inline_images: bool,
 ) -> Result<()> {
+    // Invalid local arguments must not launch or initialize the native worker.
+    let parsed_arguments = match &command {
+        crate::cli::Command::Call { name, arguments } => {
+            if name.trim().is_empty() {
+                bail!("native call requires a nonempty tool name");
+            }
+            let parsed: Value =
+                serde_json::from_str(arguments).context("invalid arguments JSON")?;
+            if !parsed.is_object() {
+                bail!("arguments must be a JSON object");
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
     let mut worker = Worker::start(&launch, "codex-browser-bridge/cli").await?;
     let run = async {
         match command {
@@ -354,32 +399,23 @@ pub async fn run_cli(
                 } else {
                     Value::Array(tools)
                 };
-                write_cli_json(&output)?;
+                write_cli_json(&output).await?;
             }
-            crate::cli::Command::Call { name, arguments } => {
-                if name.trim().is_empty() {
-                    bail!("native call requires a nonempty tool name");
-                }
-                let parsed: Value =
-                    serde_json::from_str(&arguments).context("invalid arguments JSON")?;
-                if !parsed.is_object() {
-                    bail!("arguments must be a JSON object");
-                }
+            crate::cli::Command::Call { name, .. } => {
+                let arguments = parsed_arguments.expect("call arguments validated before startup");
                 print_tool_result(
-                    worker.tool(&name, parsed, None).await?,
+                    worker.tool(&name, arguments, None).await?,
                     image_dir,
                     omit_inline_images,
-                )?;
+                )
+                .await?;
             }
             crate::cli::Command::Batch => {
                 let mut reader = BufReader::new(tokio::io::stdin());
                 let mut line_number = 0usize;
                 loop {
                     let mut line = Vec::new();
-                    let bytes =
-                        tokio::io::AsyncReadExt::take(&mut reader, (MAX_CLI_LINE_BYTES + 1) as u64)
-                            .read_until(b'\n', &mut line)
-                            .await?;
+                    let bytes = worker.read_batch_line(&mut reader, &mut line).await?;
                     if bytes == 0 {
                         break;
                     }
@@ -413,7 +449,8 @@ pub async fn run_cli(
                             .with_context(|| format!("batch stopped at line {line_number}"))?,
                         image_dir,
                         omit_inline_images,
-                    )?;
+                    )
+                    .await?;
                 }
             }
         }
@@ -510,14 +547,26 @@ impl std::fmt::Display for NativeRpcError {
 
 impl std::error::Error for NativeRpcError {}
 
-fn write_cli_json(value: &Value) -> Result<()> {
-    writeln!(std::io::stdout().lock(), "{value}").context(IncompleteOutput)?;
-    Ok(())
+async fn write_cli_line(mut bytes: Vec<u8>) -> Result<()> {
+    bytes.push(b'\n');
+    let mut stdout = tokio::io::stdout();
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stdout.write_all(&bytes).await?;
+        stdout.flush().await
+    })
+    .await
+    .context("CLI output write timed out")
+    .and_then(|result| result.map_err(Into::into))
+    .context(IncompleteOutput)
 }
 
-pub fn print_rpc_error(error: &anyhow::Error) -> Result<()> {
+async fn write_cli_json(value: &Value) -> Result<()> {
+    write_cli_line(serde_json::to_vec(value)?).await
+}
+
+pub async fn print_rpc_error(error: &anyhow::Error) -> Result<()> {
     if let Some(error) = error.downcast_ref::<NativeRpcError>() {
-        write_cli_json(&error.0)?;
+        write_cli_json(&error.0).await?;
     }
     Ok(())
 }
@@ -556,13 +605,13 @@ pub(super) fn prepare_tool_result(
     Ok(())
 }
 
-fn print_tool_result(
+async fn print_tool_result(
     mut value: Value,
     image_dir: Option<&Path>,
     omit_inline_images: bool,
 ) -> Result<()> {
     prepare_tool_result(&mut value, image_dir, omit_inline_images)?;
-    write_cli_json(&value)?;
+    write_cli_json(&value).await?;
     match value.get("isError") {
         None | Some(Value::Bool(false)) => Ok(()),
         Some(Value::Bool(true)) => bail!("native tool failed"),

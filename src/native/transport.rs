@@ -5,7 +5,7 @@ use std::{collections::VecDeque, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub(super) const END_TIMEOUT: Duration = Duration::from_secs(8);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELAY_OUTBOUND_FRAMES: usize = 256;
 pub(super) const MAX_RELAY_OUTBOUND_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NATIVE_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -55,41 +55,12 @@ impl OwnedProcess {
         if self.closed {
             return Ok(());
         }
-        #[cfg(unix)]
-        let graceful =
-            match tokio::time::timeout(Duration::from_secs(3), self.wait_before_reaping()).await {
-                Ok(Err(error)) if error.downcast_ref() == Some(&rustix::io::Errno::CHILD) => {
-                    self.closed = true;
-                    return Err(error
-                        .context("native launcher already reaped; process group ownership lost"));
-                }
-                outcome => outcome,
-            };
-        #[cfg(windows)]
-        let graceful = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        let graceful = tokio::time::timeout(Duration::from_secs(3), self.wait_for_launcher()).await;
         tracing::debug!(
             graceful = matches!(graceful, Ok(Ok(_))),
             "native launcher exit before owned tree termination"
         );
-        // Also terminate descendants if the launcher already exited on EOF.
-        if let Err(error) = self.child.start_kill() {
-            #[cfg(unix)]
-            {
-                // Linux returns ESRCH when the process group is empty; macOS/XNU can
-                // return EPERM when the only remaining member is an already-exited
-                // zombie leader (pinned by waitid(WNOWAIT) above).
-                const POSIX_EPERM: i32 = 1;
-                const POSIX_ESRCH: i32 = 3;
-                let zombie_only_eperm = cfg!(target_os = "macos")
-                    && matches!(graceful, Ok(Ok(())))
-                    && error.raw_os_error() == Some(POSIX_EPERM);
-                if error.raw_os_error() != Some(POSIX_ESRCH) && !zombie_only_eperm {
-                    return Err(error.into());
-                }
-            }
-            #[cfg(not(unix))]
-            return Err(error.into());
-        }
+        self.terminate_tree()?;
         tokio::time::timeout(END_TIMEOUT, self.child.wait())
             .await
             .context("native process termination timed out")??;
@@ -97,25 +68,64 @@ impl OwnedProcess {
         Ok(())
     }
 
+    #[cfg(windows)]
+    async fn wait_for_launcher(&mut self) -> Result<()> {
+        // JobObject is the only child wrapper installed by Launch. Wait for
+        // the inner launcher during the grace period, not the entire job.
+        // The job wrapper caches the launcher status before its own wait
+        // completes, so cancelling an early job wait can skip the later one.
+        self.child.inner_mut().wait().await?;
+        Ok(())
+    }
+
     #[cfg(unix)]
-    async fn wait_before_reaping(&mut self) -> Result<()> {
-        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    async fn wait_for_launcher(&mut self) -> Result<()> {
         use tokio::signal::unix::{signal, SignalKind};
+        let mut exits = signal(SignalKind::child())?;
+        while !self.launcher_exited()? {
+            exits.recv().await.context("child signal stream closed")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn launcher_exited(&self) -> rustix::io::Result<bool> {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
         let pid = self
             .child
             .id()
             .and_then(|n| Pid::from_raw(n as i32))
             .ok_or(rustix::io::Errno::CHILD)?;
-        let mut exits = signal(SignalKind::child())?;
-        // wait() can reap the leader while grandchildren still own the group.
-        // WNOWAIT pins its PID until start_kill has finished with the group.
-        while waitid(
+        // Keep a zombie launcher waitable while we still need its group id.
+        Ok(waitid(
             WaitId::Pid(pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
         )?
-        .is_none()
-        {
-            exits.recv().await.context("child signal stream closed")?;
+        .is_some())
+    }
+
+    fn terminate_tree(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        let launcher_exited = self
+            .launcher_exited()
+            .context("native launcher not waitable; process group ownership lost")?;
+        // On Windows the wrapper holds the job handle itself, even after the
+        // launcher has exited. On Unix the waitid check above guards the PGID.
+        if let Err(error) = self.child.start_kill() {
+            #[cfg(unix)]
+            {
+                // Linux returns ESRCH when the group is empty. XNU can return
+                // EPERM if its only member is the pinned zombie launcher.
+                const POSIX_EPERM: i32 = 1;
+                const POSIX_ESRCH: i32 = 3;
+                let zombie_only_eperm = cfg!(target_os = "macos")
+                    && launcher_exited
+                    && error.raw_os_error() == Some(POSIX_EPERM);
+                if error.raw_os_error() == Some(POSIX_ESRCH) || zombie_only_eperm {
+                    return Ok(());
+                }
+            }
+            return Err(error.into());
         }
         Ok(())
     }
@@ -123,8 +133,8 @@ impl OwnedProcess {
 
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
-        if !self.closed && (cfg!(windows) || self.child.id().is_some()) {
-            let _ = self.child.start_kill();
+        if !self.closed {
+            let _ = self.terminate_tree();
         }
     }
 }
@@ -370,5 +380,114 @@ pub(super) async fn shutdown_signal() {
             return;
         }
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::OwnedProcess;
+    use process_wrap::tokio::ChildWrapper;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::{
+        future::Future,
+        io,
+        pin::Pin,
+        process::ExitStatus,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Debug)]
+    struct ObservedChild {
+        launcher: Option<Box<Self>>,
+        pid: Option<u32>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ChildWrapper for ObservedChild {
+        fn inner(&self) -> &dyn ChildWrapper {
+            match self.launcher {
+                Some(ref child) => child.as_ref(),
+                None => self,
+            }
+        }
+
+        fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+            match self.launcher {
+                Some(ref mut child) => child.as_mut(),
+                None => self,
+            }
+        }
+
+        fn into_inner(mut self: Box<Self>) -> Box<dyn ChildWrapper> {
+            match self.launcher.take() {
+                Some(child) => child,
+                None => self,
+            }
+        }
+
+        fn id(&self) -> Option<u32> {
+            self.pid
+        }
+
+        fn start_kill(&mut self) -> io::Result<()> {
+            self.events.lock().unwrap().push("terminate tree");
+            Ok(())
+        }
+
+        fn wait(&mut self) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send + '_>> {
+            let target = if self.launcher.is_some() {
+                "wait tree"
+            } else {
+                "wait launcher"
+            };
+            self.events.lock().unwrap().push(target);
+            Box::pin(async { Ok(ExitStatus::from_raw(0)) })
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn owner_waits_for_launcher_then_terminates_then_waits_on_job() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let launcher = Box::new(ObservedChild {
+            launcher: None,
+            pid: None,
+            events: Arc::clone(&events),
+        });
+        let mut process = OwnedProcess {
+            child: Box::new(ObservedChild {
+                launcher: Some(launcher),
+                pid: None,
+                events: Arc::clone(&events),
+            }),
+            closed: false,
+        };
+        process.close().await.unwrap();
+        process.close().await.unwrap();
+        drop(process);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["wait launcher", "terminate tree", "wait tree"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_drop_does_not_signal_without_a_waitable_launcher() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        // A numeric PID is not proof of ownership. The test process is not
+        // its own child, and this spy records attempts without sending signals.
+        drop(OwnedProcess {
+            child: Box::new(ObservedChild {
+                launcher: None,
+                pid: Some(std::process::id()),
+                events: Arc::clone(&events),
+            }),
+            closed: false,
+        });
+        assert!(events.lock().unwrap().is_empty(), "{events:?}");
     }
 }

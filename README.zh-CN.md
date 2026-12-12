@@ -98,6 +98,8 @@ codex-browser-bridge --surface computer call js '{"code":"await cua.listWindows(
 - `enabled_tools` 先于 `disabled_tools` 生效，覆盖对外工具目录、直接 `tools/call` 请求和会话结束时的 `turn_ended` 钩子。
 - 应用授权使用双向 MCP form elicitation（`elicitation/create`），`accept`、`decline`、`cancel` 原样透传；CLI 非交互，返回标准 MCP 结果 `{"action": "cancel"}`。
 - 在 EOF、`SIGINT` 或 `SIGTERM` 时取消进行中的任务、发送 `turn_ended`、关闭 worker stdin，并收掉自有进程树（Windows Job Object、Unix 进程组）。超时或中断的调用绝不重放。
+- 在 batch 模式中，即使 stdin 仍开着，worker 断连也会结束命令。CLI 输出有写入时限，最后一条 JSON 可能不完整。
+- Windows 下按 Ctrl+Break 时，npm 启动器会等原生 bridge 收尾。可选的版本检查跨代理和重定向共用 1.5 秒预算。
 - 显式 turn hook 仅在匹配成功回执后清空对应 context；未确认的 hook 报告未知结果且不重放。CLI 将原生 RPC 错误帧原样写到 stdout 并非零退出。模型 token 预算、工具暴露与 UI 渲染由接收宿主负责；详见[原生接入指南](docs/native-computer-use.md)。
 
 ## 维护
