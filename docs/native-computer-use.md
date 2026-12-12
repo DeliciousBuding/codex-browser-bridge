@@ -258,6 +258,12 @@ codex-browser-bridge --surface computer --image-dir ./captures batch
   to server pings, cancels elicitations, and rejects other reverse requests.
   Notifications are consumed without a CLI event stream; use MCP for
   bidirectional events, progress, or interactive UI.
+- The npm wrapper's optional version check shares a 1.5-second budget across
+  the initial request, proxy setup, and redirects. If it runs out, startup
+  uses the previously cached result (if any).
+- CLI result and error frames have a 10-second stdout write budget. If the
+  consumer stops reading, the bridge exits nonzero without replaying the call;
+  the final JSON frame may be incomplete.
 
 ## Lifecycle
 
@@ -272,9 +278,15 @@ cleanup or interrupt (`SIGINT`/`SIGTERM`), the bridge cancels outstanding
 requests, invokes `turn_ended` (`Stop` or `Interrupt`) for each remaining open
 turn with a fresh `callId` and no `progressToken`, closes child `stdin`, and
 terminates the owned process tree (8-second `turn_ended` and transport-close
-budgets, followed by a 3-second graceful exit window and up to 8 seconds for
-process-tree termination). Timed-out or interrupted calls exit nonzero and are
-never replayed. Closing the connection with an unanswered tool call is an
+budgets, followed by a 3-second launcher grace window and up to 8 seconds for
+owned process-tree termination). The bridge retains OS ownership through
+teardown: a Windows Job handle or a waitable Unix group leader. On Unix, if
+the launcher was reaped out of band, the bridge reports loss of ownership
+rather than signalling the numeric group. Forced host termination is not a
+portable graceful-shutdown mechanism. The Windows npm wrapper stays alive
+through Ctrl+C and Ctrl+Break and preserves the native bridge's exit status;
+it does not issue a second termination. Timed-out or interrupted calls exit
+nonzero and are never replayed. Closing the connection with an unanswered tool call is an
 interrupt; closing after the calls have settled is a normal stop. Hosts that
 keep a connection across turns can send the native lifecycle hook with their
 turn metadata. The bridge cannot infer host turn boundaries from MCP alone.

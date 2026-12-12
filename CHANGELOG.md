@@ -6,6 +6,13 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+### Fixed
+
+- Exit promptly when a batch worker disconnects while the caller leaves stdin open; preserve the results already sent.
+- Bound CLI output delivery and reject invalid single-call arguments before launching a worker.
+- Keep launcher grace and owned process-tree teardown separate, and refuse to signal a Unix process group after losing ownership.
+- Preserve the native exit status after Windows Ctrl+Break and cap the optional npm update check across proxy setup and redirects.
+
 ## [3.0.8] - 2026-12-11
 
 ### Fixed

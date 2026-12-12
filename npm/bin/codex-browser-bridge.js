@@ -22,10 +22,10 @@ if (!fs.existsSync(exe)) {
 
 function start() {
   const child = spawn(exe, process.argv.slice(2), { stdio: "inherit" });
-  // Windows delivers console Ctrl+C to the child too. Keep the wrapper alive
-  // while the bridge cleans up, since child.kill() would terminate it immediately.
+  // Windows delivers console Ctrl+C and Ctrl+Break to the child too. Let
+  // the native bridge own cleanup and keep the wrapper alive for its exit.
   const windows = process.platform === "win32";
-  const signals = windows ? ["SIGINT"] : ["SIGINT", "SIGTERM"];
+  const signals = windows ? ["SIGINT", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
   const onSignal = windows ? () => {} : (signal) => child.kill(signal);
   for (const signal of signals) process.on(signal, onSignal);
 
@@ -44,7 +44,7 @@ function start() {
 // Refresh the published-version cache at most once a day with a short bounded
 // request, so `doctor` and MCP startup can report a newer release. Version and
 // help output stay instant, and a slow or unreachable registry never blocks a
-// start for more than the request timeout.
+// start for more than the total update request budget.
 const instant = process.argv.slice(2).some((arg) => ["--version", "-V", "--help", "-h"].includes(arg));
 if (instant) start();
 else refreshUpdateCache().catch(() => null).then(start);

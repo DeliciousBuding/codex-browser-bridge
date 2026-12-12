@@ -67,9 +67,9 @@ function buildConnectRequest(host, port) {
 /// Open an HTTP CONNECT tunnel to `host:port` through `proxy`. Resolves with
 /// the raw socket once the proxy answers 200, plus any bytes the proxy already
 /// forwarded after the response header (must be unshifted before TLS starts).
-function connectTunnel(proxy, host, port, timeoutMs) {
+function connectTunnel(proxy, host, port, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(proxy.port, proxy.host);
+    const socket = net.connect({ host: proxy.host, port: proxy.port, signal });
     let settled = false;
     const fail = (err) => {
       if (settled) return;
@@ -117,6 +117,8 @@ function requestBuffer(url, options = {}) {
   const timeoutMs = options.timeoutMs || DEFAULT_DOWNLOAD_TIMEOUT_MS;
   const env = options.env || process.env;
   const get = options.get || https.get;
+  const { signal } = options;
+  if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     let settled = false;
     let tunnel = null;
@@ -152,6 +154,7 @@ function requestBuffer(url, options = {}) {
           maxBytes,
           maxRedirects: maxRedirects - 1,
           timeoutMs,
+          signal,
         }).then(resolve, reject);
         return;
       }
@@ -186,7 +189,7 @@ function requestBuffer(url, options = {}) {
       res.on("error", fail);
     };
     const startDirect = () => {
-      const req = get(url, { headers, timeout: timeoutMs }, onResponse).on("error", fail);
+      const req = get(url, { headers, timeout: timeoutMs, signal }, onResponse).on("error", fail);
       req.on("timeout", () => {
         req.destroy();
         fail(new Error(`timeout: ${url}`));
@@ -202,7 +205,7 @@ function requestBuffer(url, options = {}) {
     }
     const parsed = new URL(url);
     const port = Number(parsed.port) || 443;
-    connectTunnel(proxy, parsed.hostname, port, timeoutMs)
+    connectTunnel(proxy, parsed.hostname, port, timeoutMs, signal)
       .then(({ socket, leftover }) => {
         if (leftover.length > 0) socket.unshift(leftover);
         // The request `timeout` option does not reach a socket handed over
@@ -221,6 +224,7 @@ function requestBuffer(url, options = {}) {
             path: `${parsed.pathname}${parsed.search}`,
             headers,
             timeout: timeoutMs,
+            signal,
             createConnection: () => tlsSocket,
           },
           onResponse

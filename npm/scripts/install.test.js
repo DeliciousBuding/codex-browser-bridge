@@ -474,6 +474,30 @@ test("a proxy that goes silent after CONNECT 200 times out instead of hanging", 
   assert.ok(Date.now() - started < 5000, "the idle deadline must bound the tunnel");
 });
 
+test("aborting a download closes its pending loopback CONNECT socket", {
+  timeout: 5000,
+}, async t => {
+  let header, closed;
+  const received = new Promise(resolve => { header = resolve; });
+  const peerClosed = new Promise(resolve => { closed = resolve; });
+  const proxy = await listenProxy(t, socket => {
+    t.after(() => socket.destroy());
+    socket.once("close", closed);
+    socket.on("error", err => assert.equal(err.code, "ECONNRESET"));
+    socket.once("data", header);
+  });
+  const controller = new AbortController();
+  const pending = assert.rejects(requestBuffer("https://example.invalid/update", {
+    env: { HTTPS_PROXY: "http://" + proxy.host + ":" + proxy.port },
+    timeoutMs: 1800,
+    signal: controller.signal,
+  }), /aborted/i);
+  await received;
+  controller.abort();
+  await pending;
+  await peerClosed;
+});
+
 const unsupportedLibc = process.platform === "linux" && (() => {
   try { resolveTarget(process.platform, process.arch, runtimeGlibc()); return false; }
   catch { return "requires a supported native target"; }
@@ -606,23 +630,99 @@ test("wrapper preserves argv and the child's exit code", { skip: unsupportedLibc
   assert.strictEqual(result.stdout.trim(), "argument with spaces");
 });
 
-test("Windows wrapper waits for child cleanup after its SIGINT handler runs", {
-  skip: process.platform !== "win32" && "requires Windows wrapper",
+test("wrapper starts after one update deadline across a redirect", {
+  skip: unsupportedLibc, timeout: 10000,
 }, t => {
   const wrapper = wrapperFixture(t);
-  const preload = path.join(path.dirname(wrapper), "console-event.js");
-  fs.writeFileSync(preload, `
-    const assert = require('node:assert/strict');
-    setImmediate(() => assert.ok(process.emit('SIGINT', 'SIGINT')));
-    process.once('exit', () => assert.equal(process.listenerCount('SIGINT'), 0));
-  `);
-  const child = "setTimeout(() => { console.log('cleanup complete'); process.exitCode = 7; }, 100)";
-  const result = spawnSync(process.execPath, ["--require", preload, wrapper, "-e", child], {
-    encoding: "utf8", timeout: 5000,
+  const cache = process.env.CODEX_BRIDGE_UPDATE_CACHE;
+  const base = path.dirname(cache);
+  const preload = path.join(base, "slow-update.cjs");
+  const receipt = path.join(base, "request-aborted");
+  const completed = path.join(base, "body-complete");
+  const stale = JSON.stringify({ checked_at: 1, latest: "0.0.0" });
+  fs.writeFileSync(cache, stale);
+  // A local, synthetic request stream: no DNS, socket, or registry access.
+  fs.writeFileSync(preload, [
+    "const { EventEmitter } = require('node:events');",
+    "const { PassThrough } = require('node:stream');",
+    "const fs = require('node:fs');",
+    "let requests = 0;",
+    "let firstSignal;",
+    "require('node:https').get = (_, options, respond) => {",
+    "  const request = new EventEmitter();",
+    "  const response = new PassThrough();",
+    "  const signal = options.signal;",
+    "  requests += 1;",
+    "  const first = requests === 1;",
+    "  if (first) firstSignal = signal;",
+    "  else if (signal !== firstSignal) throw new Error('redirect must use the same update budget');",
+    "  let progress;",
+    "  let finish;",
+    "  const stop = () => { clearTimeout(headers); clearInterval(progress); clearTimeout(finish); };",
+    "  const headers = setTimeout(() => {",
+    "    if (first) {",
+    "      response.statusCode = 302;",
+    "      response.headers = { location: '/synthetic-redirect' };",
+    "      respond(response);",
+    "      signal?.removeEventListener('abort', abort);",
+    "      response.end();",
+    "    } else {",
+    "      response.statusCode = 200;",
+    "      response.headers = {};",
+    "      respond(response);",
+    "      progress = setInterval(() => response.write(' '), 80);",
+    "      finish = setTimeout(() => {",
+    "        stop();",
+    "        signal?.removeEventListener('abort', abort);",
+    "        fs.writeFileSync(process.env.BRIDGE_TEST_COMPLETE, 'yes');",
+    '        response.end("{\\"version\\":\\"8.0.0\\"}");',
+    "      }, 1200);",
+    "    }",
+    "  }, first ? 750 : 10);",
+    "  const abort = () => {",
+    "    stop();",
+    "    fs.writeFileSync(process.env.BRIDGE_TEST_ABORT, 'requests=' + requests);",
+    "    response.destroy();",
+    "    request.emit('error', signal.reason);",
+    "  };",
+    "  signal?.addEventListener('abort', abort, { once: true });",
+    "  return request;",
+    "};",
+  ].join("\n"));
+  const result = spawnSync(process.execPath, [
+    "--require", preload, wrapper, "-e", "console.log('bridge started'); process.exitCode = 7",
+  ], {
+    encoding: "utf8", timeout: 6500, env: { ...process.env, NO_PROXY: "*",
+      BRIDGE_TEST_ABORT: receipt, BRIDGE_TEST_COMPLETE: completed },
   });
-  assert.strictEqual(result.status, 7, result.stderr);
-  assert.strictEqual(result.stdout.trim(), "cleanup complete");
+  assert.equal(result.status, 7, result.stderr);
+  assert.equal(result.stdout.trim(), "bridge started");
+  assert.ok(fs.existsSync(receipt), "the outstanding update request was not aborted");
+  assert.equal(fs.readFileSync(receipt, "utf8"), "requests=2");
+  assert.ok(!fs.existsSync(completed), "the update response outlasted the launch budget");
+  assert.equal(fs.readFileSync(cache, "utf8"), stale);
 });
+
+for (const signal of ["SIGINT", "SIGBREAK"]) {
+  test(`Windows wrapper waits for child cleanup after its ${signal} handler runs`, {
+    skip: process.platform !== "win32" && "requires Windows wrapper",
+  }, t => {
+    const wrapper = wrapperFixture(t);
+    const preload = path.join(path.dirname(wrapper), "console-event.js");
+    const event = JSON.stringify(signal);
+    fs.writeFileSync(preload, `
+      const assert = require('node:assert/strict');
+      setImmediate(() => assert.ok(process.emit(${event}, ${event})));
+      process.once('exit', () => assert.equal(process.listenerCount(${event}), 0));
+    `);
+    const child = "setTimeout(() => { console.log('cleanup complete'); process.exitCode = 7; }, 100)";
+    const result = spawnSync(process.execPath, ["--require", preload, wrapper, "-e", child], {
+      encoding: "utf8", timeout: 5000,
+    });
+    assert.strictEqual(result.status, 7, result.stderr);
+    assert.strictEqual(result.stdout.trim(), "cleanup complete");
+  });
+}
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
   test(`wrapper forwards ${signal} and exits with the child's signal`, {
