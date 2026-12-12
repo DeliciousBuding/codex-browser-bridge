@@ -2912,6 +2912,42 @@ fn full_context_disambiguates_partial_turn_end_and_conflicts_take_precedence() {
 }
 
 #[tokio::test]
+async fn batch_services_worker_requests_without_losing_partial_input() {
+    let (client, native) = tokio::io::duplex(1024);
+    let (cr, cw) = tokio::io::split(client);
+    let (nr, nw) = tokio::io::split(native);
+    let mut worker = Worker::from_transport(
+        JsonTransport::new(cr, cw),
+        None,
+        ToolPolicy::default(),
+        DEFAULT_START_TIMEOUT,
+        DEFAULT_TOOL_TIMEOUT,
+    );
+    let mut fixture = JsonTransport::new(nr, nw);
+    let (input, mut writer) = tokio::io::duplex(1);
+    let mut reader = BufReader::new(input);
+    let mut line = Vec::new();
+    let feed = async {
+        writer.write_all(br#"{"name":"js""#).await.unwrap();
+        send(&mut fixture, json!({"id":1,"method":"ping"})).await;
+        assert_eq!(
+            receive(&mut fixture).await,
+            json!({"jsonrpc":"2.0","id":1,"result":{}})
+        );
+        send(&mut fixture, json!({"id":2,"method":"elicitation/create"})).await;
+        assert_eq!(receive(&mut fixture).await["result"]["action"], "cancel");
+        writer.write_all(b"}\n").await.unwrap();
+    };
+    let (bytes, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(worker.read_batch_line(&mut reader, &mut line), feed)
+    })
+    .await
+    .unwrap();
+    assert_eq!(bytes.unwrap(), line.len());
+    assert_eq!(line, b"{\"name\":\"js\"}\n");
+}
+
+#[tokio::test]
 async fn cli_requires_exactly_one_response_payload_and_accepts_explicit_null() {
     for row in [
         json!({"id":1}),

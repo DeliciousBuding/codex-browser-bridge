@@ -134,6 +134,18 @@ for line in sys.stdin:
             "BRIDGE_NATIVE_FIXTURE_HANG_CLEANUP"
         ):
             continue
+        code = row.get("params", {}).get("arguments", {}).get("code")
+        if code in ("fixture/large-result", "fixture/large-error"):
+            payload = "x" * (2 * 1024 * 1024)
+            if code == "fixture/large-result":
+                reply = {"result": {"content": [{"type": "text", "text": payload}]}}
+            else:
+                reply = {
+                    "error": {"code": -32603, "message": "synthetic RPC error"},
+                    "_meta": {"payload": payload},
+                }
+            print(json.dumps({"jsonrpc": "2.0", "id": row["id"], **reply}), flush=True)
+            continue
         if row.get("params", {}).get("name") == "js" and os.environ.get(
             "BRIDGE_NATIVE_FIXTURE_HANG_JS"
         ):
@@ -155,6 +167,8 @@ for line in sys.stdin:
         ):
             result["isError"] = True
     print(json.dumps({"jsonrpc": "2.0", "id": row["id"], "result": result}), flush=True)
+    if row.get("params", {}).get("arguments", {}).get("code") == "fixture/exit-after-reply":
+        sys.exit(0)
 (root / "stdin-eof").write_text(str(os.getpid()))
 if not os.environ.get("BRIDGE_NATIVE_FIXTURE_HOLD_ON_EOF"):
     sys.exit(0)
