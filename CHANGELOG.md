@@ -6,6 +6,12 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.9] - 2026-12-12
+
+### Changed
+
+- Document how to close an active MCP session before updating and how to roll back global and pinned npm installations.
+
 ### Fixed
 
 - Exit promptly when a batch worker disconnects while the caller leaves stdin open; preserve the results already sent.
