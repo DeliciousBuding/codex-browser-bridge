@@ -205,9 +205,9 @@ function tomlRows(text) {
   const rows = new Map();
   let section = null;
   for (const line of logicalLines(text)) {
-    const header = /^\[([^\]]+)\]$/.exec(line);
-    if (header) {
-      section = header[1];
+    if (line.startsWith("[")) {
+      // An array of tables also ends the previous section.
+      section = line.startsWith("[[") ? null : line.slice(1, -1).trim();
       continue;
     }
     if (!section || !section.startsWith("mcp_servers.")) continue;
