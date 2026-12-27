@@ -6,8 +6,15 @@ Format: one bullet per change, no hard line wraps. 中文版见 [CHANGELOG.zh-CN
 
 ## [Unreleased]
 
+## [3.0.9] - 2026-12-27
+
+### Changed
+
+- Document how to close an active MCP session before updating and how to roll back global and pinned npm installations.
+
 ### Fixed
 
+- Stop scanning MCP environment keys at TOML arrays of tables to avoid false alarms from skill settings. Add Codex 26.1218.51550 launch samples with audio settings.
 - Exit promptly when a batch worker disconnects while the caller leaves stdin open; preserve the results already sent.
 - Bound CLI output delivery and reject invalid single-call arguments before launching a worker.
 - Keep launcher grace and owned process-tree teardown separate, and refuse to signal a Unix process group after losing ownership.

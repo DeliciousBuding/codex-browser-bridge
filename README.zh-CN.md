@@ -79,6 +79,7 @@ codex-browser-bridge --surface computer call js '{"code":"await cua.listWindows(
 ## 升级说明
 
 - **从 2.x 或 3.0.0 升级到 3.0.x：** 阅读 [docs/upgrade-v3.md](docs/upgrade-v3.md)（兼容浏览器适配层及其结构化工具已在 3.0.1 移除）。
+- **在 3.0.x 内升级或回退：** 先结束旧 MCP 会话，[安装或锁定目标版本](docs/upgrade-v3.md#updating-or-rolling-back-within-30x)，再重新连接。
 - **从 1.x 升级到 2.x：** 阅读 [docs/upgrade-v2.md](docs/upgrade-v2.md)。
 
 ## 平台支持

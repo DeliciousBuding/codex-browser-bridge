@@ -79,6 +79,7 @@ It does not implement CDP, DOM snapshots, locators, observation cursors, tool pr
 ## Upgrading
 
 - **From 2.x or 3.0.0 to 3.0.x:** read [docs/upgrade-v3.md](https://github.com/DeliciousBuding/codex-browser-bridge/blob/main/docs/upgrade-v3.md) (the compatibility browser adapter and its structured tools were removed in 3.0.1).
+- **Updating or rolling back within 3.0.x:** stop the old MCP session, [install or pin the desired version](https://github.com/DeliciousBuding/codex-browser-bridge/blob/main/docs/upgrade-v3.md#updating-or-rolling-back-within-30x), then reconnect.
 - **From 1.x to 2.x:** read [docs/upgrade-v2.md](https://github.com/DeliciousBuding/codex-browser-bridge/blob/main/docs/upgrade-v2.md).
 
 ## Platform support

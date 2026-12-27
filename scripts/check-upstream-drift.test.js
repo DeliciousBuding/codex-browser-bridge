@@ -40,6 +40,22 @@ function run(root) {
   return result;
 }
 
+test("array tables end the MCP section without hiding later launch rows", () => {
+  const rows = tomlRows([
+    "[mcp_servers.node_repl.env]",
+    'REAL_ENV = "value"',
+    "[[skills.config]] # unrelated settings",
+    'path = "sample"',
+    "enabled = true",
+    "[[skills.config]]",
+    "enabled = false",
+    "[mcp_servers.cua_repl.env]",
+    'ADDED_ENV = "value"',
+  ].join("\n"));
+  assert.deepEqual(rows.get("node_repl").env, ["REAL_ENV"]);
+  assert.deepEqual(rows.get("cua_repl").env, ["ADDED_ENV"]);
+});
+
 test("the TOML scan and the JSON shape agree on the same row", () => {
   const toml = [
     "[mcp_servers.node_repl]",

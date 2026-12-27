@@ -20,6 +20,12 @@ The compatibility removal is included in `3.0.1` despite the patch version.
 If your configuration uses `--surface browser` or any of the removed flags
 below, update it before upgrading from 2.x or 3.0.0.
 
+## Updating or rolling back within 3.0.x
+
+Finish active work and stop the bridge's MCP sessions in their clients before updating. On Windows a running global binary can cause npm to report an EPERM cleanup warning even when installation succeeds. An existing session still runs the old process. Check the new `codex-browser-bridge --version`, then reconnect the client.
+
+A client configured with an exact `npx` package version does not follow the global install. Restore its previous version pin and reconnect to roll back that client. For a global install, install the exact known-good version (for example, `npm install -g @delicious233/codex-browser-bridge@3.0.8`) and reconnect.
+
 ## What changed
 
 1. **Claude Code plugin (`mcp.json`) and client examples (`examples/*.json`)**
